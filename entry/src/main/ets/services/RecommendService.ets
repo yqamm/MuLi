@@ -1,6 +1,7 @@
 import { BiliHttp, J } from './BiliHttp';
 import { VideoCard } from '../model/BiliModels';
 import { shortCount } from '../common/Format';
+import { AppPrefs } from './AppPrefs';
 
 const TAG = 'MuLiRcmd';
 
@@ -220,12 +221,18 @@ export class RecommendService {
 
   /**
    * 单条推荐 → 卡片。
-   * 信息流里混有直播卡（goto=live）与广告（goto=ad），这里只保留视频，
-   * 直播卡交给直播页消费，广告直接跳过。
+   * 信息流里混有直播卡（goto=live）与广告（goto=ad），这里只保留视频。
+   * 广告一律跳过；直播卡是否混入由「设置 - 推荐版块 - 直播卡片不混入」决定（默认混入）。
+   *
+   * 直播卡的 id 是直播间号而不是 aid，若不过滤会以「aid = 房间号」的视频卡出现在首页，
+   * 点进去是一个取不到播放地址的页面 —— 所以开关打开时必须在解析阶段就丢掉。
    */
   private static mapItem(item: Record<string, Object>): VideoCard | null {
     const goto: string = J.str(item, 'goto');
     if (goto === 'ad') {
+      return null;
+    }
+    if (goto === 'live' && AppStorage.get<boolean>(AppPrefs.KEY_REC_HIDE_LIVE) === true) {
       return null;
     }
     const owner: Record<string, Object> = J.obj(item, 'owner');

@@ -1,9 +1,11 @@
 import { BOTTOM_PAD_LG, BOTTOM_PAD_PHONE, PAGE_PADDING } from '../common/DesignSpec';
+import { pushParamPage } from '../common/AppNav';
 import { DynamicCard, DynamicPageData, QuickUp, UserOpenParam, VideoCard, VideoOpenParam } from '../model/BiliModels';
 import { AuthService } from '../services/AuthService';
 import { AppPrefs } from '../services/AppPrefs';
 import { DynamicService } from '../services/DynamicService';
 import { DynamicCardView } from '../components/DynamicCardView';
+import { QuickUpCell } from '../components/QuickUpCell';
 import { ListFooter, StateView } from '../components/StateView';
 import { ScrollSignal } from '../common/ScrollSignal';
 import { pasteboard } from '@kit.BasicServicesKit';
@@ -11,10 +13,24 @@ import { systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 
-/** 快捷入口头像单元宽度（含昵称） */
-const QUICK_CELL_WIDTH: number = 52;
-/** 快捷入口头像直径 */
-const QUICK_AVATAR_SIZE: number = 44;
+/**
+ * 单个 UP 的动态首页缓存（按 mid 分桶）。
+ *
+ * 以前只有一份 `upItems`，切换 UP 时先把上一份当成新的用 —— 表现就是
+ * 「点 B 头像，下方还是 A 的动态，必须下拉刷新一次才对」。按 mid 分开存之后
+ * 既修掉这个错乱，来回切换也不用重复请求。
+ */
+class UpPageCache {
+  items: Array<DynamicCard> = [];
+  offset: string = '';
+  hasMore: boolean = true;
+
+  constructor(items: Array<DynamicCard>, offset: string, hasMore: boolean) {
+    this.items = items;
+    this.offset = offset;
+    this.hasMore = hasMore;
+  }
+}
 
 /**
  * 动态页（页签二）：关注 UP 主动态流。
@@ -23,6 +39,14 @@ const QUICK_AVATAR_SIZE: number = 44;
  *  1. 顶部新增「快捷 UP 主」行，可左右滑动，一行或两行（设置 → 播放 → 动态 → 快捷入口行数）。
  *     点某个头像即只看该 UP 的动态，再点一次或点首位的「综合」恢复默认混排。
  *  2. 视频动态的封面卡放大，统计数字压进封面底边，操作按钮移到卡外单独一行。
+ *
+ * V2.1.3 改版要点（快捷入口）：
+ *  1. 取消「每行 4 个」的列数上限：横向 Scroll 里可一直往右滑，一次最多拉 40 个 UP 主。
+ *  2. 两行模式下「全部」独占第一列，其下方用下一个 UP 头像补齐，不再留空。
+ *     每列头像数仍由行数决定（1 行 = 每列 1 个，2 行 = 每列 2 个）。
+ *  3. 切换筛选后下方内容立刻跟随：每个 UP 的动态单独缓存（按 mid 分桶）。
+ *  4. 切换不再卡：头像单元拆成独立组件，选中态走 @Provide/@Consume，
+ *     ForEach 的 key 不再带 activeMid —— 以前点一次头像要销毁重建整行最多 40 个节点。
  *
  * 该接口未登录恒返回 -101，因此未登录时不发请求，直接给登录引导；
  * 登录成功后由 AppStorage 的 loginTick 信号触发重载（登录页在别的路由，无法直接回调）。
@@ -43,17 +67,24 @@ export struct DynamicPage {
   @State errorText: string = '';
   @State needLogin: boolean = false;
   @State hasMore: boolean = true;
-  /** 当前只看哪个 UP 的动态；0 表示默认混排 */
-  @State activeMid: number = 0;
+  /**
+   * 当前只看哪个 UP 的动态；0 表示默认混排。
+   *
+   * 用 @Provide 而不是 @State：头像单元组件里用 @Consume 直连这个值，
+   * 选中态才能在 ForEach 复用旧节点的前提下单独刷新（见 QuickUpCell 注释）。
+   */
+  @Provide('dynQuickActiveMid') activeMid: number = 0;
   /** 翻页游标（接口给的 data.offset；不能叫 offset，会与 CustomComponent 的同名属性冲突） */
   private nextOffset: string = '';
-  /** 混排列表与单个 UP 列表各自缓存，来回切换不必重新请求 */
+  /** 混排列表缓存：切到单个 UP 再切回来不必重新请求 */
   private mixedItems: Array<DynamicCard> = [];
   private mixedOffset: string = '';
   private mixedHasMore: boolean = true;
-  private upItems: Array<DynamicCard> = [];
-  private upOffset: string = '';
-  private upHasMore: boolean = true;
+  /** 单个 UP 的列表缓存，按 mid 分开存（混用是「切换后内容不跟随」的根因） */
+  private upCache: Map<number, UpPageCache> = new Map();
+  /** 快捷头像是否已按当前上限拉过一轮（行数变更时不再重复请求） */
+  private quickFetched: boolean = false;
+  private quickFetching: boolean = false;
 
   aboutToAppear(): void {
     this.loadFirstPage();
@@ -77,13 +108,13 @@ export struct DynamicPage {
     this.mixedItems = [];
     this.mixedOffset = '';
     this.mixedHasMore = true;
-    this.upItems = [];
-    this.upOffset = '';
-    this.upHasMore = true;
+    this.upCache.clear();
+    this.quickFetched = false;
   }
 
-  private capacity(): number {
-    return AppPrefs.dynQuickCapacity(this.quickRowMode);
+  /** 快捷头像单次拉取上限（行数只决定每列叠几个，不再决定列数） */
+  private fetchLimit(): number {
+    return AppPrefs.dynQuickFetchLimit();
   }
 
   private rows(): number {
@@ -126,33 +157,39 @@ export struct DynamicPage {
     }
   }
 
-  /** 快捷 UP 行：优先 /dynamic/uplist，未登录或失败则用已加载动态里的作者去重补足 */
+  /** 快捷 UP 行：优先 /dynamic/uplist，不足上限的部分用已加载动态里的作者去重补足 */
   private async loadQuickUps(cards: Array<DynamicCard>): Promise<void> {
-    const want: number = this.capacity();
-    let ups: Array<QuickUp> = await DynamicService.quickUps(want);
-    if (ups.length < want) {
-      const fallback: Array<QuickUp> = DynamicService.quickUpsFromCards(cards, want);
-      for (let i = 0; i < fallback.length && ups.length < want; i++) {
-        let exists: boolean = false;
-        for (let j = 0; j < ups.length; j++) {
-          if (ups[j].mid === fallback[i].mid) {
-            exists = true;
-            break;
+    if (this.quickFetching) {
+      return;
+    }
+    this.quickFetching = true;
+    try {
+      const want: number = this.fetchLimit();
+      const ups: Array<QuickUp> = await DynamicService.quickUps(want);
+      if (ups.length < want) {
+        const fallback: Array<QuickUp> = DynamicService.quickUpsFromCards(cards, want);
+        for (let i = 0; i < fallback.length && ups.length < want; i++) {
+          let exists: boolean = false;
+          for (let j = 0; j < ups.length; j++) {
+            if (ups[j].mid === fallback[i].mid) {
+              exists = true;
+              break;
+            }
+          }
+          if (!exists) {
+            ups.push(fallback[i]);
           }
         }
-        if (!exists) {
-          ups.push(fallback[i]);
-        }
       }
+      this.quickUps = ups;
+      this.quickFetched = true;
+    } finally {
+      this.quickFetching = false;
     }
-    this.quickUps = ups;
   }
 
   private ensureQuickUps(): void {
-    if (this.needLogin) {
-      return;
-    }
-    if (this.quickUps.length >= this.capacity()) {
+    if (this.needLogin || this.quickFetched || this.quickFetching) {
       return;
     }
     this.loadQuickUps(this.mixedItems);
@@ -175,18 +212,43 @@ export struct DynamicPage {
       }
       this.hasMore = page.hasMore && page.cards.length > 0;
       if (filtering) {
-        this.upItems = appended;
-        this.upOffset = this.nextOffset;
-        this.upHasMore = this.hasMore;
+        this.saveUpCache(this.activeMid, appended, this.nextOffset, this.hasMore);
       } else {
         this.mixedItems = appended;
         this.mixedOffset = this.nextOffset;
         this.mixedHasMore = this.hasMore;
+        // 翻页后可能出现新作者：uplist 给不满上限时继续补足快捷头像
+        this.mergeQuickUpsFromCards();
       }
     } catch (err) {
       this.hasMore = false;
     } finally {
       this.loadingMore = false;
+    }
+  }
+
+  /** 用已加载动态里的作者补足快捷头像（不改动已有顺序，只追加缺的） */
+  private mergeQuickUpsFromCards(): void {
+    const want: number = this.fetchLimit();
+    if (this.quickUps.length >= want) {
+      return;
+    }
+    const fallback: Array<QuickUp> = DynamicService.quickUpsFromCards(this.items, want);
+    const next: Array<QuickUp> = this.quickUps.slice();
+    for (let i = 0; i < fallback.length && next.length < want; i++) {
+      let exists: boolean = false;
+      for (let j = 0; j < next.length; j++) {
+        if (next[j].mid === fallback[i].mid) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        next.push(fallback[i]);
+      }
+    }
+    if (next.length > this.quickUps.length) {
+      this.quickUps = next;
     }
   }
 
@@ -213,40 +275,71 @@ export struct DynamicPage {
     if (target === this.activeMid) {
       return;
     }
-    // 先把当前列表存回对应缓存
-    if (this.activeMid === 0) {
-      this.mixedItems = this.items;
-      this.mixedOffset = this.nextOffset;
-      this.mixedHasMore = this.hasMore;
-    } else {
-      this.upItems = this.items;
-      this.upOffset = this.nextOffset;
-      this.upHasMore = this.hasMore;
-    }
+    // 先把当前列表存回它自己的缓存槽，切回来才能秒开
+    this.stashCurrent();
     this.activeMid = target;
-    this.scroller.scrollEdge(Edge.Top);
     if (target === 0) {
       if (this.mixedItems.length > 0) {
         this.items = this.mixedItems;
         this.nextOffset = this.mixedOffset;
         this.hasMore = this.mixedHasMore;
         this.errorText = '';
+        this.scrollToTopSoon();
         return;
       }
       this.items = [];
       this.nextOffset = '';
       this.hasMore = true;
       await this.loadFirstPage();
+      this.scrollToTopSoon();
       return;
     }
-    if (this.upItems.length > 0) {
-      this.items = this.upItems;
-      this.nextOffset = this.upOffset;
-      this.hasMore = this.upHasMore;
+    // 关键：缓存按 mid 取，不能拿「上一个看过的 UP」的列表顶上
+    const cached: UpPageCache | undefined = this.upCache.get(target);
+    if (cached !== undefined && cached.items.length > 0) {
+      this.items = cached.items;
+      this.nextOffset = cached.offset;
+      this.hasMore = cached.hasMore;
       this.errorText = '';
+      this.scrollToTopSoon();
       return;
     }
     await this.loadFiltered(target);
+    this.scrollToTopSoon();
+  }
+
+  /** 把当前列表存回它所属的缓存槽（混排 / 某个 UP） */
+  private stashCurrent(): void {
+    // 空列表 / 出错时不覆盖缓存：下拉失败一次不该把本来正常的缓存清空
+    if (this.items.length === 0) {
+      return;
+    }
+    if (this.activeMid === 0) {
+      this.mixedItems = this.items;
+      this.mixedOffset = this.nextOffset;
+      this.mixedHasMore = this.hasMore;
+      return;
+    }
+    this.saveUpCache(this.activeMid, this.items, this.nextOffset, this.hasMore);
+  }
+
+  private saveUpCache(mid: number, items: Array<DynamicCard>, offset: string, hasMore: boolean): void {
+    if (mid <= 0) {
+      return;
+    }
+    this.upCache.set(mid, new UpPageCache(items, offset, hasMore));
+  }
+
+  /**
+   * 切完筛选把列表带回顶部。
+   *
+   * 延后一拍再滚：状态刚改完时 List 还在用旧内容量高度，立刻滚会被下一次布局吃掉，
+   * 表现就是「头像选中了，下方看着还停在原来的位置」。
+   */
+  private scrollToTopSoon(): void {
+    setTimeout(() => {
+      this.scroller.scrollEdge(Edge.Top);
+    }, 30);
   }
 
   private async loadFiltered(mid: number): Promise<void> {
@@ -257,17 +350,18 @@ export struct DynamicPage {
     this.errorText = '';
     try {
       const page: DynamicPageData = await DynamicService.loadSpacePage(mid, '');
+      // 不管用户有没有切走，结果都先存进它自己的槽
+      this.saveUpCache(mid, page.cards, page.offset, page.hasMore);
       if (this.activeMid !== mid) {
         return;
       }
       this.items = page.cards;
       this.nextOffset = page.offset;
       this.hasMore = page.hasMore;
-      this.upItems = page.cards;
-      this.upOffset = page.offset;
-      this.upHasMore = page.hasMore;
     } catch (err) {
-      this.errorText = err instanceof Error ? err.message : '加载该 UP 的动态失败';
+      if (this.activeMid === mid) {
+        this.errorText = err instanceof Error ? err.message : '加载该 UP 的动态失败';
+      }
     } finally {
       this.loading = false;
       this.refreshing = false;
@@ -282,7 +376,7 @@ export struct DynamicPage {
 
   private openUser(mid: number): void {
     if (this.pathStack !== undefined && mid > 0) {
-      this.pathStack.pushPathByName('user', new UserOpenParam(mid));
+      pushParamPage(this.pathStack, 'user', new UserOpenParam(mid));
     }
   }
 
@@ -292,7 +386,7 @@ export struct DynamicPage {
     }
     const param: VideoOpenParam = new VideoOpenParam(video.bvid, video.aid, video.cid);
     param.focusComment = focusComment;
-    this.pathStack.pushPathByName('video', param);
+    pushParamPage(this.pathStack, 'video', param);
   }
 
   /** 点赞：先乐观更新，失败回滚并提示（未登录直接引导登录） */
@@ -324,7 +418,7 @@ export struct DynamicPage {
     if (this.activeMid === 0) {
       this.mixedItems = next;
     } else {
-      this.upItems = next;
+      this.saveUpCache(this.activeMid, next, this.nextOffset, this.hasMore);
     }
   }
 
@@ -437,103 +531,71 @@ export struct DynamicPage {
     .justifyContent(FlexAlign.Center)
   }
 
-  /** 单个快捷头像：头像 + 昵称，可选未读小圆点 */
-  @Builder
-  quickCell(up: QuickUp) {
-    Column({ space: 5 }) {
-      Stack({ alignContent: Alignment.TopEnd }) {
-        if (up.face.length > 0) {
-          Image(up.face)
-            .width(QUICK_AVATAR_SIZE)
-            .height(QUICK_AVATAR_SIZE)
-            .borderRadius(QUICK_AVATAR_SIZE / 2)
-            .objectFit(ImageFit.Cover)
-            .alt($r('app.color.bg_field'))
-            .draggable(false)
-            .borderWidth(this.activeMid === up.mid ? 2 : 0)
-            .borderColor($r('app.color.brand_primary'))
-        } else {
-          Circle()
-            .width(QUICK_AVATAR_SIZE)
-            .height(QUICK_AVATAR_SIZE)
-            .fill($r('app.color.bg_field'))
-        }
-        if (up.hasUpdate) {
-          Circle()
-            .width(9)
-            .height(9)
-            .fill($r('app.color.brand_primary'))
-            .borderWidth(1.5)
-            .borderColor($r('app.color.bg_card'))
-        }
-      }
-      .width(QUICK_AVATAR_SIZE)
-      .height(QUICK_AVATAR_SIZE)
-
-      Text(up.name.length > 0 ? up.name : 'UP')
-        .fontSize(10)
-        .fontColor(this.activeMid === up.mid ? $r('app.color.brand_primary') : $r('app.color.text_tertiary'))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .textAlign(TextAlign.Center)
-        .width(QUICK_CELL_WIDTH)
-    }
-    .width(QUICK_CELL_WIDTH)
-    .onClick(() => {
-      this.pickUp(up.mid);
-    })
-    .gesture(LongPressGesture().onAction(() => {
-      this.openUser(up.mid);
-    }))
-  }
-
-  /** 首位「综合」入口：恢复默认混排 */
+  /** 首位「综合」入口：恢复默认混排（头像本体在 QuickUpCell 里，mid 传 0） */
   @Builder
   mixedCell() {
-    Column({ space: 5 }) {
-      Stack({ alignContent: Alignment.Center }) {
-        Circle()
-          .width(QUICK_AVATAR_SIZE)
-          .height(QUICK_AVATAR_SIZE)
-          .fill(this.activeMid === 0 ? $r('app.color.brand_tint') : $r('app.color.bg_field'))
-        SymbolGlyph($r('sys.symbol.square_grid_2x2'))
-          .fontSize(20)
-          .fontColor([this.activeMid === 0 ? $r('app.color.brand_primary') : $r('app.color.text_tertiary')])
+    QuickUpCell({
+      mid: 0,
+      name: '综合',
+      face: '',
+      hasUpdate: false,
+      onPick: () => {
+        this.pickUp(0);
       }
-      .width(QUICK_AVATAR_SIZE)
-      .height(QUICK_AVATAR_SIZE)
+    })
+  }
 
-      Text('综合')
-        .fontSize(10)
-        .fontColor(this.activeMid === 0 ? $r('app.color.brand_primary') : $r('app.color.text_tertiary'))
-        .maxLines(1)
-        .width(QUICK_CELL_WIDTH)
-        .textAlign(TextAlign.Center)
-    }
-    .width(QUICK_CELL_WIDTH)
-    .onClick(() => {
-      this.pickUp(0);
+  /** 单个 UP 头像（头像本体在 QuickUpCell，这里只负责绑回调） */
+  @Builder
+  upCell(up: QuickUp) {
+    QuickUpCell({
+      mid: up.mid,
+      name: up.name,
+      face: up.face,
+      hasUpdate: up.hasUpdate,
+      onPick: () => {
+        this.pickUp(up.mid);
+      },
+      onOpen: () => {
+        this.openUser(up.mid);
+      }
     })
   }
 
   /**
-   * 快捷 UP 主行：横向滚动。一行时平铺，两行时每列竖排两个，
-   * 因此「左右滑动」在两行模式下依然只沿水平方向。
+   * 快捷 UP 主行：横向滚动，列数不设上限，可一直向右滑。
+   *
+   * 1 行：全部 | UP#0 | UP#1 | …
+   * 2 行：第一列 = 全部(上) + UP#0(下)，之后每列两个 UP（UP#1/UP#2、UP#3/UP#4 …），
+   *       「全部」下方不再留空。
+   * 「左右滑动」始终只沿水平方向，每列头像数由行数决定。
    */
   @Builder
   quickStrip() {
     Scroll() {
       Row({ space: 12 }) {
-        this.mixedCell()
-        // 按列分组：每列 rows() 个头像
+        if (this.rows() === 2) {
+          // 两行：全部独占第一列，下格用下一个 UP 补齐
+          Column({ space: 10 }) {
+            this.mixedCell()
+            if (this.quickUps.length > 0) {
+              this.upCell(this.quickUps[0])
+            }
+          }
+          .alignItems(HorizontalAlign.Center)
+        } else {
+          this.mixedCell()
+        }
+
+        // 按列分组：每列 rows() 个头像（两行模式已从 UP#0 之后分组）
         ForEach(this.quickColumns(), (column: Array<QuickUp>) => {
           Column({ space: 10 }) {
             ForEach(column, (up: QuickUp) => {
-              this.quickCell(up)
-            }, (up: QuickUp) => `q-${up.mid}-${this.activeMid}`)
+              this.upCell(up)
+            }, (up: QuickUp) => `q-${up.mid}-${up.hasUpdate ? 1 : 0}`)
           }
           .alignItems(HorizontalAlign.Center)
-        }, (column: Array<QuickUp>, index: number) => `c-${index}-${this.rows()}`)
+        }, (column: Array<QuickUp>, index: number) => this.columnKey(column, index))
       }
       .padding({ left: PAGE_PADDING, right: PAGE_PADDING, top: 8, bottom: 8 })
       .alignItems(VerticalAlign.Top)
@@ -544,14 +606,36 @@ export struct DynamicPage {
     .width('100%')
   }
 
-  /** 把 quickUps 按列切分（每列 rows() 个），两行模式下即左右并列的双行 */
+  /**
+   * 列的稳定键：列下标 + 行数 + 选中态 + 该列首个头像。
+   *
+   * 键里带上数据与选中态，数据变化或切换过滤时整列重建，避免 ForEach 复用旧节点
+   * 导致选中边框 / 头像不刷新。
+   */
+  private columnKey(column: Array<QuickUp>, index: number): string {
+    // 只跟数据走：不再带 activeMid。选中态由 QuickUpCell 里的 @Consume 直接刷新，
+    // 带上来就会「点一次头像 → 整行 40 个节点全部重建」，那正是切换卡顿的来源。
+    let signature: string = '';
+    for (let i = 0; i < column.length; i++) {
+      signature += `${column[i].mid}${column[i].hasUpdate ? 'u' : ''}_`;
+    }
+    return `c-${index}-${this.rows()}-${signature}`;
+  }
+
+  /**
+   * 把 quickUps 按列切分（每列 rows() 个），不再受列数上限约束。
+   *
+   * 两行模式下「全部」占了第一列的上格，所以从 quickUps[1] 开始两两分组
+   * （quickUps[0] 已画在「全部」下方）。
+   */
   private quickColumns(): Array<Array<QuickUp>> {
     const columns: Array<Array<QuickUp>> = [];
     const perColumn: number = this.rows();
-    const limit: number = Math.min(this.capacity(), this.quickUps.length);
-    for (let i = 0; i < limit; i += perColumn) {
+    const total: number = this.quickUps.length;
+    const start: number = perColumn === 2 ? 1 : 0;
+    for (let i = start; i < total; i += perColumn) {
       const column: Array<QuickUp> = [];
-      for (let j = 0; j < perColumn && i + j < limit; j++) {
+      for (let j = 0; j < perColumn && i + j < total; j++) {
         column.push(this.quickUps[i + j]);
       }
       columns.push(column);
@@ -712,9 +796,8 @@ export struct DynamicPage {
     .onRefreshing(() => {
       this.refreshing = true;
       if (this.activeMid > 0) {
-        this.upItems = [];
-        this.upOffset = '';
-        this.upHasMore = true;
+        // 重拉当前这个 UP：先扔掉它的缓存，避免又拿回旧列表
+        this.upCache.delete(this.activeMid);
         this.loadFiltered(this.activeMid);
       } else {
         this.mixedItems = [];

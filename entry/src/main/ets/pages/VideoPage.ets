@@ -1,5 +1,5 @@
 import { HdsNavDestination } from '@kit.UIDesignKit';
-import { display, window, KeyboardAvoidMode, uiMaterial } from '@kit.ArkUI';
+import { display, window, KeyboardAvoidMode, uiMaterial, FrameNode } from '@kit.ArkUI';
 import { audio } from '@kit.AudioKit';
 import { systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
@@ -9,7 +9,7 @@ import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { BOTTOM_PAD_PHONE, PAGE_PADDING } from '../common/DesignSpec';
 import { durationText, plainCount, pubTimeText, shortCount } from '../common/Format';
 import { AuthorStat, FavFolder, UserOpenParam, VideoCard, VideoDetail, VideoOpenParam, emptyVideoCard } from '../model/BiliModels';
-import { VideoService } from '../services/VideoService';
+import { PlaySource, VideoService } from '../services/VideoService';
 import { VideoPlayer } from '../services/VideoPlayer';
 import { RecommendService } from '../services/RecommendService';
 import { PlayerPrefs } from '../services/PlayerPrefs';
@@ -20,11 +20,14 @@ import { HiddenCommentStore } from '../services/HiddenCommentStore';
 import { LibraryService } from '../services/LibraryService';
 import { HistoryStore } from '../services/HistoryStore';
 import { BiliCookie } from '../services/BiliHttp';
+import { PlaybackSession, PlaybackSnapshot } from '../services/PlaybackSession';
+import { PlaybackGuard } from '../services/PlaybackGuard';
+import { PiPRegistry } from '../services/PiPRegistry';
 import { ListFooter, StateView } from '../components/StateView';
 import { LevelBadge } from '../components/LevelBadge';
 import { PlayerSettingsPanel } from '../components/PlayerSettingsPanel';
 import { AppPrefs } from '../services/AppPrefs';
-import { NAV_ID } from '../common/AppNav';
+import { NAV_ID, pushParamPage } from '../common/AppNav';
 import { PiPWindow } from '@kit.ArkUI';
 
 const PLAYER_BAR_HEIGHT: number = 44;
@@ -46,14 +49,33 @@ const PORTRAIT_SIDE_ZONE_RATIO: number = 0.20;
 const TAB_KEYS: Array<string> = ['brief', 'comments', 'settings'];
 /** 评论输入框的组件 id：打开浮层后按 id 申请焦点，弹出键盘 */
 const COMPOSER_INPUT_ID: string = 'muli_composer_input';
+/** 播放页根节点的组件 id：用来判断这份页面实例是不是还挂在视图树上（见 checkZombiePage） */
+const PAGE_ROOT_ID: string = 'muli_video_page_root';
+/** 僵死页面自检间隔（毫秒） */
+const ZOMBIE_CHECK_MS: number = 3000;
 /** 收藏面板里夹封面色块的高度（vp）：两列宽度约 165，16:9 左右最耐看 */
 const FOLDER_COVER_H: number = 84;
 /** 系统半模态承载的三个面板：收藏夹选择 / 播放设置 / 评论长按操作 */
 const SHEET_FAV: string = 'fav';
 const SHEET_SETTINGS: string = 'settings';
 const SHEET_COMMENT: string = 'comment';
-/** 画中画内容高度（px）：小窗宽高比由这个高度和视频比例共同决定，720 是系统推荐档位 */
-const PIP_CONTENT_HEIGHT: number = 720;
+/**
+ * 画中画内容的长边（px）：V2.1.3 起按视频**真实分辨率**的长宽比定窗口，
+ * 横屏视频就是横的长方形，不再被系统按 9:16 竖窗塞进去留上下黑边。
+ * 1280 是系统推荐的高清档位，长边定死后短边由比例推出。
+ */
+const PIP_LONG_EDGE: number = 1280;
+/**
+ * 画中画起窗看门狗（V2.1.5）。
+ *
+ * 实测：9:16 竖屏视频请求小窗时，系统的 startPiP() 会**不返回也不报错**，
+ * 于是 pipStarting 永远为 true —— 之后每次点小窗都被开头那个 if 挡掉，
+ * 用户看到的就是「竖屏进不去，切到下一个横屏也进不去」。
+ * 这里给它一个上限：超时就按失败处理，并把控制器丢掉重建。
+ */
+const PIP_START_TIMEOUT_MS: number = 4500;
+/** 画中画 / 播控中心里「前进 / 后退」一次跳多少毫秒（规格要求 5 秒） */
+const PIP_SEEK_STEP_MS: number = 5000;
 /** 评论输入的表情面板：b 站是纯文本表情，插入后按 [名称] 显示 */
 const COMPOSER_EMOJIS: Array<string> = [
   'doge', '妙啊', '支持', '微笑', '笑哭', '鼓掌', '点赞', '吃瓜',
@@ -136,12 +158,13 @@ class PortraitEntry {
 class PortraitPrefetch {
   param: VideoOpenParam = new VideoOpenParam('', 0, 0);
   detail: VideoDetail = new VideoDetail();
-  url: string = '';
+  /** 预取到的播放源（V2.1.5 起带音轨：DASH 视频轨 + 独立音轨） */
+  source: PlaySource = new PlaySource();
 
-  constructor(param: VideoOpenParam, detail: VideoDetail, url: string) {
+  constructor(param: VideoOpenParam, detail: VideoDetail, source: PlaySource) {
     this.param = param;
     this.detail = detail;
-    this.url = url;
+    this.source = source;
   }
 }
 
@@ -182,6 +205,28 @@ class ActiveDanmaku {
 /** 一条弹幕轨道的占用情况：freeAt 之前不再往这条轨道塞新弹幕，避免叠字 */
 class DanmakuLane {
   freeAt: number = 0;
+}
+
+/**
+ * 弹幕可绘制区域的几何（V2.1.3 修正）。
+ *
+ * 旧实现是「轨道数 = floor(区域高 / 轨道高)」，再固定按「字号 × 1.6」的行高摆放：
+ * 显示区域选 25% 时，手机竖屏的视频区只有 200 多 vp，25% 约 45~55vp，
+ * floor(50 / 29) = 1 —— 整个 25% 区域只能放一条轨道，所有弹幕都挤在同一条线上叠字，
+ * 这正是「25% 只显示在一条线」的根因。
+ *
+ * 现在改成：先按比例算出整段区域高度，再按区域**均分**轨道（轨道数四舍五入至少 1 条），
+ * 弹幕铺满整个显示区域，不再挤成一条线。
+ */
+class DanmakuLayout {
+  /** 滚动 / 顶部固定弹幕区域的顶部（vp） */
+  top: number = 0;
+  /** 显示区域总高度（vp） */
+  height: number = 0;
+  /** 均分后每条轨道的高度（vp） */
+  laneHeight: number = 20;
+  /** 轨道条数 */
+  lanes: number = 1;
 }
 
 /**
@@ -251,6 +296,8 @@ export struct VideoPage {
   @State commentRefreshing: boolean = false;
   /** 当前展开楼中楼的顶层评论 rpid（空 = 全部收起，一次只展开一条） */
   @State expandedRpid: string = '';
+  /** 定位高亮中的评论 rpid（消息中心点进来的那条，3.5 秒后自动取消高亮） */
+  @State focusedRpid: string = '';
   /** 当前楼中楼已加载的子回复 */
   @State subComments: Array<VideoComment> = [];
   @State subLoading: boolean = false;
@@ -297,6 +344,14 @@ export struct VideoPage {
   @StorageLink(AppPrefs.KEY_TOP_IMMERSIVE) @Watch('onTopStyleChanged') topImmersive: boolean = true;
   /** 关闭沉浸时增量条颜色：0 = 黑色，1 = 白色 */
   @StorageLink(AppPrefs.KEY_TOP_INSET_COLOR) @Watch('onTopStyleChanged') topInsetColor: number = 0;
+  /**
+   * 画中画四项（V2.1.3）：与「我的 - 设置 - 播放器」「播放区 - 设置 - 画中画」共用同一批
+   * AppStorage key，两处开关从此永远同步；播放页按这里的值决定能不能进小窗、进小窗后停不停。
+   */
+  @StorageLink(AppPrefs.KEY_PIP_ENABLED) @Watch('onPipPrefsChanged') pipEnabled: boolean = true;
+  @StorageLink(AppPrefs.KEY_PIP_AUTO_ENTER) @Watch('onPipPrefsChanged') pipAutoEnter: boolean = false;
+  @StorageLink(AppPrefs.KEY_PIP_KEEP_PLAYING) pipKeepPlaying: boolean = true;
+  @StorageLink(AppPrefs.KEY_PIP_DANMAKU) pipDanmaku: boolean = false;
   /** 本地点赞态：relation 接口返回，未登录恒 false */
   @State liked: boolean = false;
   /** 点赞文案（直接存展示值，避免「方法里算出来的字符串」不触发界面刷新） */
@@ -339,6 +394,12 @@ export struct VideoPage {
   private pipController: PiPWindow.PiPController | undefined = undefined;
   private pipStarting: boolean = false;
   private pipActive: boolean = false;
+  /** 小窗归属身份（PiPRegistry 用）：多份播放页实例同时存在时，只允许最新的一份持有小窗 */
+  private pipPageId: string = '';
+  /** 尺寸未知时推迟武装的重试计数（V2.1.6） */
+  private pipArmTries: number = 0;
+  /** 起小窗的看门狗定时器：startPiP 不返回时要能自己收场（V2.1.5） */
+  private pipStartTimer: number = -1;
   /** 进小窗前是否正在播：退出小窗后照原样恢复，别自己开播也别把本该播的停掉 */
   private pipPlayingBefore: boolean = false;
   /**
@@ -352,6 +413,30 @@ export struct VideoPage {
    * 否则「返回 → 进小窗 → 关小窗 → 返回」会一直循环，退不出播放页。
    */
   private pipSuppressed: boolean = false;
+  /**
+   * 「退到桌面 / 切到别的应用」由系统自动起小窗（V2.1.3 规格）。
+   * setAutoStartEnabled(true) 之后，主窗口一进后台系统就拉起小窗，不需要用户先点小窗按钮。
+   */
+  private pipAutoArmed: boolean = false;
+  /**
+   * 本页是否「自己压栈打开了下一层」（推荐视频 / 随机连播 / UP 主页）。
+   *
+   * NavDestination 的 onHidden 在两种情况下都会来：被自己压的页面盖住、以及应用退到桌面 / 切到别的应用。
+   * 只有前者该暂停播放并撤掉「自动进小窗」；后者必须保持播放、保留系统侧登记，
+   * 否则「退到桌面自动进画中画」永远起不来（V2.1.3 回归修复）。
+   */
+  private pushedChild: boolean = false;
+  /** 应用是否已退到后台（EntryAbility.onBackground 广播），用来复核 onHidden 的性质 */
+  private appInBackground: boolean = false;
+  /** 兜底定时器：退后台后小窗迟迟没起来，别让声音留在后台空响 */
+  private hiddenWatchdog: number = -1;
+  /** 系统上报的真实画面宽高（px）：画中画窗口与播控中心都按这个比例算，别再拿 @State 里的派生比例反推 */
+  private videoPixelWidth: number = 0;
+  private videoPixelHeight: number = 0;
+  /** 播控中心 / 通知栏的媒体会话：音频长时任务要靠活跃的 AVSession 才校验通过 */
+  private playbackSession: PlaybackSession = new PlaybackSession();
+  /** 播控状态同步的节流时间戳（毫秒）：进度每秒回调一次，不必每秒都发一次 IPC */
+  private sessionSyncedAt: number = 0;
   /** 底部弹层的系统级材质（与「我的」页换背景弹窗一致；能力不支持时为 undefined，退回普通半模态） */
   private sheetMaterial: uiMaterial.ImmersiveMaterial | undefined = undefined;
   @State sheetMaterialOn: boolean = false;
@@ -445,10 +530,118 @@ export struct VideoPage {
   private originalBrightness: number = -1;
   private startVolume: number = 8;
   private holdSpeedActive: boolean = false;
+  /** DASH 音轨失败后的单文件回落只做一次，避免反复重建播放器 */
+  private audioFallbackTried: boolean = false;
+  /**
+   * 消息定位到的那条评论（V2.1.6）。
+   *
+   * 定位流程是「查 root 评论 → 插到评论列表首位 → 滚过去」，但评论列表是另一条并发请求：
+   * 它一回来（reset）就整体替换 comments，刚插进去的那条会被冲掉 ——
+   * 表现出来就是「进了视频、也提示定位成功，列表里却根本没有那条」。
+   * 所以这里记住它，之后每次给 comments 赋值都重新贴回首位。
+   */
+  private pinnedComment: VideoComment | null = null;
+  /** 单路播放守卫里的身份（V2.1.4 补充）：别的播放页起播时要能把本页按住 */
+  private playbackOwner: string = '';
+  /** 本页是否在栈顶可见：被盖住的页面不该反过来去抢正在看的这一路 */
+  private pageVisible: boolean = true;
+  /** 僵死页面自检：定时器句柄 / 连续未命中次数 / 是否已处理过 */
+  private zombieTimer: number = -1;
+  private zombieMiss: number = 0;
+  private pageZombieDone: boolean = false;
+
+  /**
+   * 抢占播放权：同一时刻只允许一路出声。
+   *
+   * 被抢占时（别的播放页开始播了）无条件停住本页，不管 @State 里的 playing 是否同步 ——
+   * 之前 onHidden 里用 `if (this.playing)` 决定要不要 pause，状态一旦漂了就会两路同时出声。
+   */
+  private claimPlayback(): void {
+    if (!this.pageVisible) {
+      return;
+    }
+    PlaybackGuard.claim(this.playbackOwner);
+  }
+
+  private pauseByGuard(): void {
+    if (this.player.isPlaying) {
+      console.info('MuLi playback stolen by another page: pause this one');
+      this.pausedForPush = true;
+      this.player.pause();
+    }
+    // 小窗里还在放也算「另一路」：把窗口一并收掉，别留一个没有主的画面
+    if (this.pipActive) {
+      this.pipSuppressed = true;
+      this.stopPiP();
+    }
+  }
+
+  /**
+   * 「僵死页面」自检（V2.1.4 补充）。
+   *
+   * 偶发：从画中画还原回应用后再返回上一页，视图树里已经没有播放页的节点了（dumpLayout 也看不到），
+   * 但这一份页面实例还活着、播放器还在后台继续出声 —— 用户在别的页面按暂停当然停不掉它，
+   * 再播另一条就成了「两段视频同时在播」。
+   *
+   * 这里每隔几秒确认一次根节点是否还在树上：应用在前台、节点已经不在了，就说明这一页已经走了，
+   * 只是销毁回调没来，自己把声音与小窗收掉。连续两次都确认不到才动手，避免转场的那一两帧误判。
+   */
+  private checkZombiePage(): void {
+    if (this.appInBackground || this.pageZombieDone) {
+      return;
+    }
+    let node: FrameNode | null = null;
+    try {
+      node = this.getUIContext().getFrameNodeById(PAGE_ROOT_ID);
+    } catch (err) {
+      return;
+    }
+    if (node !== null) {
+      this.zombieMiss = 0;
+      return;
+    }
+    this.zombieMiss++;
+    if (this.zombieMiss < 2) {
+      return;
+    }
+    this.pageZombieDone = true;
+    this.stopZombieWatch();
+    console.info('MuLiVideo zombie page detected: stop playback');
+    this.pipSuppressed = true;
+    if (this.pipActive || this.pipController !== undefined) {
+      this.stopPiP();
+    }
+    this.player.pause();
+    this.stopBackgroundTask();
+  }
+
+  private startZombieWatch(): void {
+    this.stopZombieWatch();
+    this.zombieTimer = setInterval(() => {
+      this.checkZombiePage();
+    }, ZOMBIE_CHECK_MS);
+  }
+
+  private stopZombieWatch(): void {
+    if (this.zombieTimer !== -1) {
+      clearInterval(this.zombieTimer);
+      this.zombieTimer = -1;
+    }
+  }
 
   aboutToAppear(): void {
+    this.playbackOwner = PlaybackGuard.acquire(() => {
+      this.pauseByGuard();
+    });
+    this.pipPageId = `pip-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
+    this.claimPlayback();
+    this.startZombieWatch();
     this.player.onStateChange = (state: string) => {
       this.playing = state === 'playing';
+      if (state === 'playing') {
+        // 真开始出声了就主张一次：把还留在后台 / 被盖住的那一路停掉
+        this.claimPlayback();
+      }
       // 播放中常亮，暂停 / 播完 / 出错立刻还系统默认，避免用户放着不动就永远不息屏
       this.setKeepScreenOn(state === 'playing');
       // 弹幕时钟：开播重新锚定，暂停时把已走过的那段折成静态位置（弹幕停在原地）
@@ -468,7 +661,15 @@ export struct VideoPage {
           this.player.seek(this.resumeMs);
           this.resumeMs = 0;
         }
+        // 起播后才接播控中心：这时画面尺寸与时长都已上报，元数据一次就是对的
+        this.syncPlaybackSession(true);
+        this.armPiPAutoStart();
+      } else {
+        this.syncPlaybackSession(true);
       }
+      // 小窗按钮的图标跟着真实播放状态走：只在「切小窗 / 点按钮」时同步不够，
+      // 播完自动连播、切集、播控中心操作都会改状态，漏一次图标就反了（V2.1.5）
+      this.syncPiPControlStatus();
     };
     this.player.onProgress = (positionMs: number, durationMs: number) => {
       if (this.dragging) {
@@ -487,6 +688,17 @@ export struct VideoPage {
         this.historySavedAt = now;
         this.recordHistory(Math.floor(positionMs / 1000));
       }
+      // 播控中心的进度条靠这条推送跟手（内部按 1 秒节流）
+      this.syncPlaybackSession(false);
+    };
+    this.player.onAudioFailed = () => {
+      // 高清音轨挂了：回落单文件 mp4（有声音、720P），不要出现「1080P 但没声」
+      if (this.audioFallbackTried) {
+        return;
+      }
+      this.audioFallbackTried = true;
+      this.toast('高清音轨不可用，已切回兼容播放');
+      this.fallbackToSingleFile();
     };
     this.player.onError = (message: string) => {
       this.playError = message;
@@ -503,14 +715,22 @@ export struct VideoPage {
       this.onPlayCompleted();
     };
     this.player.onVideoSize = (width: number, height: number) => {
+      // 真实像素宽高：画中画窗口比例、播控中心的画面比例都按它算
+      if (width > 0 && height > 0) {
+        this.videoPixelWidth = width;
+        this.videoPixelHeight = height;
+      }
       // 只在竖屏连播用得上：按真实比例给画面容器定高，画面才能贴着顶部排，不再居中留黑
       const aspect: number = height > 0 ? height / width : 0;
       if (aspect > 0 && Math.abs(aspect - this.videoAspect) > 0.001) {
         this.videoAspect = aspect;
       }
+      this.syncPiPSize();
     };
     this.bindKeyboard();
     this.bindAppLifecycle();
+    // 播控中心 / 通知栏的播放、暂停、拖动、快进快退都回落到本页
+    this.bindPlaybackSession();
     this.initSheetMaterial();
     this.startDanmakuLoop();
     this.bootstrap();
@@ -554,8 +774,22 @@ export struct VideoPage {
   }
 
   private onAppBackground(): void {
+    this.appInBackground = true;
     // 画中画里画面还在播，退到后台不能停——停了小窗就是一张静止画面
     if (this.pipActive) {
+      return;
+    }
+    // V2.1.3：已开启「退后台自动进小窗」，系统会紧接着把画面交给小窗。
+    // 这里同样不能暂停，否则自动拉起的小窗里是冻住的第一帧（与手动进小窗同一个道理）。
+    if (this.autoPiPWanted()) {
+      // onHidden 可能抢在前面把播放停了 / 把登记撤了，这里补一次：登记要幂等重开，画面要接着走
+      this.armPiPAutoStart();
+      // 长时任务在这儿才申请：前台看视频时不必常驻一条「后台播放中」的通知，
+      // 退后台这一下又还有足够时间把任务挂上（小窗起来后进程本来也不会被挂起）
+      this.startBackgroundTask();
+      if (!this.player.isPlaying && this.pipKeepPlaying) {
+        this.player.play();
+      }
       return;
     }
     // 只有「正在播」才算中断：本来就是暂停状态，回来也不该自己动起来
@@ -568,6 +802,8 @@ export struct VideoPage {
   }
 
   private async onAppForeground(): Promise<void> {
+    this.appInBackground = false;
+    this.clearHiddenWatchdog();
     if (this.pipActive) {
       return;
     }
@@ -608,11 +844,191 @@ export struct VideoPage {
   }
 
   /**
-   * 进入画中画。
+   * 建好画中画控制器（幂等）：主动进小窗与「退后台自动进小窗」共用。
    *
    * 只有一版实现：直接复用页面里那颗 XComponent（id 'muli_video_canvas'）的 surface，
    * 系统把这块画面搬到小窗里，播放器完全不用换源，所以画质、弹幕、进度都是连续的。
    * 代价是画面所有权在小窗手上——此时原页面不可见，页面里的弹幕层也不会被看到（预期行为）。
+   */
+  private async ensurePiPController(): Promise<boolean> {
+    if (this.pipController !== undefined) {
+      return true;
+    }
+    const config: PiPWindow.PiPConfiguration = {
+      context: this.context(),
+      componentController: this.xController,
+      navigationId: NAV_ID,
+      templateType: PiPWindow.PiPTemplateType.VIDEO_PLAY,
+      // 宽高都按视频真实比例给（长边 1280）：只给高度，横屏视频会被系统塞成 9:16 竖窗，上下全是黑边
+      contentWidth: this.pipContentWidth(),
+      contentHeight: this.pipContentHeight(),
+      // 「前进 / 后退 5 秒」：VIDEO_PLAY 模板里对应 FAST_FORWARD_BACKWARD 这一组
+      controlGroups: [PiPWindow.VideoPlayControlGroup.FAST_FORWARD_BACKWARD],
+      defaultWindowSizeType: 1,
+      cornerAdsorptionEnabled: true
+    };
+    try {
+      const controller: PiPWindow.PiPController = await PiPWindow.create(config);
+      controller.on('stateChange', (state: PiPWindow.PiPState, reason: string) => {
+        this.onPipStateChanged(state, reason);
+      });
+      controller.on('controlEvent', (event: PiPWindow.ControlEventParam) => {
+        this.onPipControlEvent(event);
+      });
+      controller.on('controlPanelActionEvent', (event: PiPWindow.PiPActionEventType) => {
+        this.onPipAction(event);
+      });
+      this.pipController = controller;
+      return true;
+    } catch (err) {
+      this.pipController = undefined;
+      console.warn(`MuLi PiP create failed: ${String(err)}`);
+      return false;
+    }
+  }
+
+  /**
+   * 画中画设置改动（任一处设置页改了立刻生效，不用重进播放页）。
+   *
+   * 「自动进小窗」是系统级的常驻开关，必须在设置变化时主动开 / 关，
+   * 否则用户把它关掉之后，退到桌面仍然会自动弹小窗。
+   */
+  private onPipPrefsChanged(): void {
+    if (this.autoPiPWanted()) {
+      this.armPiPAutoStart();
+      return;
+    }
+    this.disarmPiPAutoStart();
+    // 关掉自动小窗后不再需要常驻后台：前台时把长时任务收掉，免得通知栏一直挂着
+    if (!this.pipActive) {
+      this.stopBackgroundTask();
+    }
+  }
+
+  /** 规格里的「退到桌面 / 切到别的应用自动进小窗」是否具备条件（开关 + 系统支持） */
+  private autoPiPWanted(): boolean {
+    return this.pipEnabled && this.pipAutoEnter && PiPWindow.isPiPEnabled();
+  }
+
+  /**
+   * 退后台兜底：小窗迟迟没起来时把画面停住。
+   * 自动小窗在个别机型 / 系统开关下会静默失败，不停的话声音会留在后台空响。
+   */
+  private armHiddenWatchdog(): void {
+    this.clearHiddenWatchdog();
+    this.hiddenWatchdog = setTimeout(() => {
+      this.hiddenWatchdog = -1;
+      if (this.pipActive || !this.appInBackground) {
+        return;
+      }
+      if (this.player.isPlaying) {
+        console.info('MuLi PiP auto-start silent fail: pause in background');
+        this.interrupted = true;
+        this.interruptMs = this.positionMs;
+        this.player.pause();
+      }
+      // 小窗没起来就不用后台跑了，把长时任务收掉，通知栏别留一条空任务
+      this.stopBackgroundTask();
+    }, 2400);
+  }
+
+  private clearHiddenWatchdog(): void {
+    if (this.hiddenWatchdog !== -1) {
+      clearTimeout(this.hiddenWatchdog);
+      this.hiddenWatchdog = -1;
+    }
+  }
+
+  /** 关掉「自动进小窗」：把系统侧的自动拉起撤掉 */
+  private disarmPiPAutoStart(): void {
+    if (!this.pipAutoArmed || this.pipController === undefined) {
+      this.pipAutoArmed = false;
+      return;
+    }
+    try {
+      this.pipController.setAutoStartEnabled(false);
+      this.pipAutoArmed = false;
+      console.info('MuLi PiP auto-start disarmed');
+    } catch (err) {
+      this.pipAutoArmed = false;
+      console.warn(`MuLi PiP auto-start disarm failed: ${String(err)}`);
+    }
+  }
+
+  /**
+   * 开启「回到桌面 / 切到别的应用时自动进画中画」（V2.1.3 规格）。
+   *
+   * 视频起播后调一次即可。系统在**第一次** setAutoStartEnabled(true) 时缓存当前 Navigation 栈顶，
+   * 所以这里必须等播放页已经在栈顶、画面已经挂上 XComponent 之后再开，
+   * 否则自动拉起的小窗背后会是别的页面。
+   */
+  private async armPiPAutoStart(): Promise<void> {
+    if (this.pipAutoArmed || this.pipStarting || this.videoParam.bvid.length === 0) {
+      return;
+    }
+    // 两个开关任一关掉都不该自动起小窗：默认「自动进小窗」是关的，只保留手动点小窗按钮
+    if (!this.autoPiPWanted()) {
+      return;
+    }
+    // 尺寸还没上报就等一下：竖屏视频此刻按 16:9 武装，系统会建成横窗（两侧大黑边）
+    if (this.videoPixelWidth <= 0 && this.videoPixelHeight <= 0 && this.pipArmTries < 6) {
+      this.pipArmTries++;
+      console.info(`MuLi PiP arm deferred: size unknown (${this.pipArmTries})`);
+      setTimeout(() => {
+        this.armPiPAutoStart();
+      }, 300);
+      return;
+    }
+    this.pipArmTries = 0;
+    // 自动小窗同样要接管归属：否则旧页面残留的小窗会一直挂在桌面上（V2.1.5）
+    PiPRegistry.takeOver(this.pipPageId, () => {
+      this.yieldPiP();
+    });
+    const ready: boolean = await this.ensurePiPController();
+    if (!ready) {
+      return;
+    }
+    const controller: PiPWindow.PiPController | undefined = this.pipController;
+    if (controller === undefined) {
+      return;
+    }
+    try {
+      // 真实比例可能比 create 那会儿才拿到（onVideoSize 晚于 prepared）：登记前按最新宽高对齐一次
+      controller.updateContentSize(this.pipContentWidth(), this.pipContentHeight());
+    } catch (err) {
+      console.warn(`MuLi PiP content size update failed: ${String(err)}`);
+    }
+    try {
+      controller.setAutoStartEnabled(true);
+      this.pipAutoArmed = true;
+      console.info(`MuLi PiP auto-start armed: ${this.pipContentWidth()}x${this.pipContentHeight()}`);
+    } catch (err) {
+      this.pipAutoArmed = false;
+      console.warn(`MuLi PiP auto-start failed: ${String(err)}`);
+    }
+  }
+
+  /**
+   * 统一压栈入口：先记一笔「下一层是本页自己推的」。
+   *
+   * NavDestination 的 onHidden 分不清「被自己压的页面盖住」和「应用退到后台」，
+   * 靠这一笔标记区分：自己压的才暂停 + 撤掉自动小窗，退后台则保留登记继续播。
+   */
+  private pushChild(name: string, param: Object): void {
+    if (this.pathStack === undefined) {
+      return;
+    }
+    this.pushedChild = true;
+    // 兜底：万一这次压栈没成（栈已变空等），别让标记一直挂着，
+    // 否则下一次退到桌面会被误判成「被别的页面盖住」，自动小窗就又不起作用了
+    setTimeout(() => {
+      this.pushedChild = false;
+    }, 1500);
+    pushParamPage(this.pathStack, name, param);
+  }
+
+  /**
+   * 进入画中画（顶部小窗按钮 / 横竖屏连播按返回时调用）。
    */
   private async enterPiP(): Promise<void> {
     if (this.pipStarting || this.pipActive) {
@@ -620,6 +1036,10 @@ export struct VideoPage {
     }
     if (this.videoParam.bvid.length === 0) {
       this.toast('视频还没加载好，稍后再试');
+      return;
+    }
+    if (!this.pipEnabled) {
+      this.toast('设置里已关闭「后台画中画」');
       return;
     }
     if (!PiPWindow.isPiPEnabled()) {
@@ -634,39 +1054,171 @@ export struct VideoPage {
     this.pipPlayingBefore = this.player.isPlaying;
     this.pipActive = true;
     try {
-      if (this.pipController === undefined) {
-        const config: PiPWindow.PiPConfiguration = {
-          context: this.context(),
-          componentController: this.xController,
-          navigationId: NAV_ID,
-          templateType: PiPWindow.PiPTemplateType.VIDEO_PLAY,
-          contentWidth: this.pipContentWidth(),
-          contentHeight: PIP_CONTENT_HEIGHT,
-          controlGroups: [],
-          defaultWindowSizeType: 1,
-          cornerAdsorptionEnabled: true
-        };
-        this.pipController = await PiPWindow.create(config);
-        this.pipController.on('stateChange', (state: PiPWindow.PiPState, reason: string) => {
-          this.onPipStateChanged(state, reason);
-        });
-        this.pipController.on('controlEvent', (event: PiPWindow.ControlEventParam) => {
-          this.onPipControlEvent(event);
-        });
-        this.pipController.on('controlPanelActionEvent', (event: PiPWindow.PiPActionEventType) => {
-          this.onPipAction(event);
-        });
+      // 先拆掉旧会话再建：绑到失效 surface 上就是「小窗卡死」的那一类（V2.1.6）
+      await this.resetPiPController();
+      const ready: boolean = await this.ensurePiPController();
+      if (!ready) {
+        throw new Error('PiP controller unavailable');
       }
+      // 接管小窗归属：把之前那份播放页可能还挂着的小窗先关掉（V2.1.5）
+      PiPRegistry.takeOver(this.pipPageId, () => {
+        this.yieldPiP();
+      });
       await this.startBackgroundTask();
-      await this.pipController.startPiP();
+      let started: boolean = await this.startPiPWithSize(false);
+      if (!started && this.pipAspect() < 1) {
+        /**
+         * 竖屏视频（9:16）单独一档兜底（V2.1.5）：
+         * 部分机型不接受「高 > 宽」的 contentSize，startPiP 既不成功也不回调。
+         * 这时退成 16:9 的横窗，画面按比例居中（左右留黑），至少小窗能出来、能继续播。
+         */
+        console.warn(`MuLi PiP portrait fallback: aspect=${this.pipAspect().toFixed(3)}`);
+        started = await this.startPiPWithSize(true);
+      }
+      if (!started) {
+        throw new Error('PiP start timeout');
+      }
     } catch (err) {
       this.pipActive = false;
-      this.restorePiPPlayState();
-      this.pipPlayingBefore = false;
-      this.stopBackgroundTask();
-      this.toast(this.pipErrorText(err));
-    } finally {
       this.pipStarting = false;
+      this.stopBackgroundTask();
+      // 起不来就把控制器丢掉，下次重新建（留着会让后续每次尝试都被同一条坏会话拖住）
+      this.dropPiPController();
+      /**
+       * 失败时**不能**再 restorePiPPlayState（它会重新 play）：
+       * 起窗失败这一刻应用往往已经被系统切到后台，再 play 就是一段看不见画面、
+       * 也关不掉的声音 —— 用户说的「回到桌面还能听见上一个视频」就是这条路径。
+       * 前台失败（用户还看得见页面）则保持原状，不打断。
+       */
+      if (this.appInBackground) {
+        this.player.pause();
+      }
+      this.pipPlayingBefore = false;
+      this.toast(this.pipErrorText(err));
+      return;
+    }
+    this.pipStarting = false;
+  }
+
+  /**
+   * 按指定比例起小窗，带超时（V2.1.5）。
+   *
+   * `landscape` 为真时强制 16:9（竖屏视频的兜底档）。
+   */
+  private async startPiPWithSize(landscape: boolean): Promise<boolean> {
+    const controller: PiPWindow.PiPController | undefined = this.pipController;
+    if (controller === undefined) {
+      return false;
+    }
+    try {
+      if (landscape) {
+        controller.updateContentSize(PIP_LONG_EDGE, Math.round(PIP_LONG_EDGE * 9 / 16));
+      } else {
+        controller.updateContentSize(this.pipContentWidth(), this.pipContentHeight());
+      }
+    } catch (err) {
+      console.warn(`MuLi PiP content size update failed: ${String(err)}`);
+    }
+    return this.startPiPWithTimeout(controller);
+  }
+
+  /**
+   * startPiP + 看门狗。
+   *
+   * 系统在个别比例 / 个别稿件上会「既不成功也不报错」，Promise 永远挂着；
+   * 没有超时的话 pipStarting 一直是 true，用户之后每次点小窗都毫无反应（看起来就是小窗卡死）。
+   */
+  private startPiPWithTimeout(controller: PiPWindow.PiPController): Promise<boolean> {
+    return new Promise<boolean>((resolve: (value: boolean) => void) => {
+      let settled: boolean = false;
+      const finish = (ok: boolean): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        if (this.pipStartTimer !== -1) {
+          clearTimeout(this.pipStartTimer);
+          this.pipStartTimer = -1;
+        }
+        resolve(ok);
+      };
+      this.pipStartTimer = setTimeout(() => {
+        this.pipStartTimer = -1;
+        if (!settled) {
+          console.warn('MuLi PiP start timeout, treat as failure');
+          finish(false);
+        }
+      }, PIP_START_TIMEOUT_MS);
+      controller.startPiP().then(() => {
+        console.info(`MuLi PiP started ${this.pipContentWidth()}x${this.pipContentHeight()}`);
+        finish(true);
+      }).catch((err: Error) => {
+        console.warn(`MuLi PiP start failed: ${err.message}`);
+        finish(false);
+      });
+    });
+  }
+
+  /** 丢掉当前控制器：解监听、关窗、清引用，下次重新 create */
+  private dropPiPController(): void {
+    const controller: PiPWindow.PiPController | undefined = this.pipController;
+    this.pipController = undefined;
+    this.pipAutoArmed = false;
+    if (controller === undefined) {
+      return;
+    }
+    try {
+      controller.off('stateChange');
+      controller.off('controlEvent');
+      controller.off('controlPanelActionEvent');
+    } catch (err) {
+      // 已回收时忽略
+    }
+    controller.stopPiP().catch(() => {
+      // 已经不在小窗态时会抛，忽略
+    });
+  }
+
+  /**
+   * 让出小窗（别的播放页要接管，或自动小窗被顶掉）。
+   *
+   * 只 stopPiP 是不够的：窗口关掉后播放器还在跑，应用又在后台，
+   * 用户听到的就是「上一个视频的声音，却看不到画面」——
+   * 这条正是「小窗卡死 + 后台残留上一个视频声音」里那一路声音的来源。
+   */
+  private yieldPiP(): void {
+    this.pipSuppressed = true;
+    this.pipActive = false;
+    this.pipPlayingBefore = false;
+    this.player.pause();
+    this.stopPiP();
+  }
+
+  /**
+   * 重建控制器前的清理：**先真的停掉旧窗口，再解监听**。
+   *
+   * create 出来的控制器绑的是当次那颗 XComponent 的 surface；
+   * 页面重建过、或上一次起窗失败过，复用旧会话就会把画面绑到已销毁的 surface 上，
+   * 表现就是「小窗出来了但画面冻结」。每次起窗都重建，代价是几十毫秒，换来的是稳。
+   */
+  private async resetPiPController(): Promise<void> {
+    const controller: PiPWindow.PiPController | undefined = this.pipController;
+    this.pipController = undefined;
+    this.pipAutoArmed = false;
+    if (controller === undefined) {
+      return;
+    }
+    try {
+      await controller.stopPiP();
+    } catch (err) {
+      // 窗口根本没建起来 / 已经销毁：忽略
+    }
+    try {
+      controller.off('stateChange');
+      controller.off('controlEvent');
+      controller.off('controlPanelActionEvent');
+    } catch (err) {
+      // 已回收时忽略
     }
   }
 
@@ -685,26 +1237,104 @@ export struct VideoPage {
   private onPipStateChanged(state: PiPWindow.PiPState, reason: string): void {
     if (state === PiPWindow.PiPState.STARTED) {
       this.pipActive = true;
+      this.clearHiddenWatchdog();
       // 系统把应用切后台时会触发 'muli_app_background'，pipActive 为真时那边直接放行，不会暂停
+      // 「进入/退出画中画不自动暂停」关掉时，进小窗这一刻把画面停住（小窗里是当前帧，不再往下走）
+      if (!this.pipKeepPlaying && this.player.isPlaying) {
+        this.player.pause();
+      } else if (this.pipKeepPlaying && this.pipPlayingBefore && !this.player.isPlaying) {
+        // 开关是「不自动暂停」：进小窗这一下的竞态把播放停了就补回来，
+        // 否则表现就是「开了不暂停，偶尔进小窗还是停住」（V2.1.5）
+        this.player.play();
+      }
+      // 「画中画显示弹幕」关掉时不再逐帧重绘弹幕层：小窗期间页面不可见，白跑 30fps 只费电
+      if (!this.pipDanmaku) {
+        this.stopDanmakuLoop();
+      }
       this.syncPiPControlStatus();
+      this.syncPlaybackSession(true);
+      /**
+       * 再补两次同步（V2.1.5）：STARTED 这一下控制层还没画出来，
+       * 此时推的状态会被丢掉，小窗上的按钮停在默认的「播放」图标上——
+       * 视频明明在播却显示 ▶，看起来就是「图标反了」。
+       */
+      setTimeout(() => {
+        if (this.pipActive) {
+          this.syncPiPControlStatus();
+        }
+      }, 280);
+      setTimeout(() => {
+        if (this.pipActive) {
+          this.syncPiPControlStatus();
+        }
+      }, 900);
       return;
     }
     if (state === PiPWindow.PiPState.STOPPED || state === PiPWindow.PiPState.ERROR) {
       this.pipActive = false;
+      this.pageVisible = true;
+      // 回到原页面继续画弹幕（进小窗时可能被上面的开关停掉了）
+      this.startDanmakuLoop();
       this.stopBackgroundTask();
-      if (reason === 'panelActionRestore' || reason === 'dragDelete' || reason === 'panelActionDelete') {
-        // 拖进垃圾桶 / 点「关闭」：播放也该停，否则声音会留在后台；
-        // 同时标记一次「本次返回别再起小窗」，让用户可以真的退出播放页
+      if (state === PiPWindow.PiPState.ERROR) {
+        // 小窗异常退出（系统回收 / 渲染异常）：窗口已经不在，声音必须一起停，
+        // 否则就是用户报的「桌面能听见上一个视频、却看不见画面」
+        console.warn(`MuLi PiP error exit: ${reason}`);
         this.pipSuppressed = true;
-        this.restorePiPPlayState();
+        this.pipPlayingBefore = false;
+        this.player.pause();
+        this.syncPiPControlStatus();
+        return;
+      }
+      /**
+       * 小窗被关掉（拖进垃圾桶 / 点关闭）与「还原回原页面」必须分开处理：
+       * 前者是用户不要这段播放了，一定得停 —— 之前这里统一走 restorePiPPlayState，
+       * 进小窗前在播就把播放器重新 play 起来，应用还在后台，于是声音留在看不见的地方继续放，
+       * 用户回到应用再播另一条，听起来就是「两段视频同时在播、还关不掉」。
+       */
+      if (reason === 'dragDelete' || reason === 'panelActionDelete') {
+        this.pipSuppressed = true;
+        this.pipPlayingBefore = false;
+        this.player.pause();
+        this.syncPiPControlStatus();
+        this.syncPlaybackSession(true);
+        return;
+      }
+      if (reason === 'panelActionRestore') {
+        // 还原回原页面：按「进入/退出画中画不自动暂停」决定要不要动播放状态
+        this.pipSuppressed = true;
+        if (!this.pipKeepPlaying) {
+          this.player.pause();
+        } else if (this.pipPlayingBefore && !this.player.isPlaying) {
+          // 语义是「退出时也不自动暂停」：中途被别的分支停掉就补一次续播（V2.1.5）
+          this.player.play();
+        }
+        this.syncPiPControlStatus();
+        return;
+      }
+      // 其它退出（系统回收 / 直接 stopPiP）：只把后台任务收掉，播放状态原样留着
+      if (!this.pipKeepPlaying) {
+        this.player.pause();
       }
     }
   }
 
-  private onPipControlEvent(event: PiPWindow.ControlEventParam): void {
+  private async onPipControlEvent(event: PiPWindow.ControlEventParam): Promise<void> {
     if (event.controlType === PiPWindow.PiPControlType.VIDEO_PLAY_PAUSE) {
-      this.player.toggle();
+      // 必须等 toggle 真的落地再同步：toggle 是异步的，立刻读 isPlaying 拿到的还是旧值，
+      // 推给小窗的就是「反过来的图标」（V2.1.5）
+      await this.player.toggle();
       this.syncPiPControlStatus();
+      this.syncPlaybackSession(true);
+      return;
+    }
+    // V2.1.3：小窗上的「前进 / 后退」——按 5 秒相对跳，与播控中心、页面内快进快退同一套逻辑
+    if (event.controlType === PiPWindow.PiPControlType.FAST_FORWARD) {
+      this.seekBy(PIP_SEEK_STEP_MS);
+      return;
+    }
+    if (event.controlType === PiPWindow.PiPControlType.FAST_BACKWARD) {
+      this.seekBy(-PIP_SEEK_STEP_MS);
       return;
     }
     if (event.controlType === PiPWindow.PiPControlType.VIDEO_NEXT) {
@@ -721,6 +1351,11 @@ export struct VideoPage {
   private onPipAction(event: PiPWindow.PiPActionEventType): void {
     if (event === 'playbackStateChanged') {
       this.syncPiPControlStatus();
+      this.syncPlaybackSession(true);
+    } else if (event === 'fastForward') {
+      this.seekBy(PIP_SEEK_STEP_MS);
+    } else if (event === 'fastBackward') {
+      this.seekBy(-PIP_SEEK_STEP_MS);
     } else if (event === 'nextVideo' || event === 'previousVideo') {
       this.playRandomNext();
       this.syncPiPControlStatus();
@@ -732,9 +1367,11 @@ export struct VideoPage {
     if (this.pipController === undefined) {
       return;
     }
+    const playing: boolean = this.player.isPlaying;
     try {
       this.pipController.updatePiPControlStatus(PiPWindow.PiPControlType.VIDEO_PLAY_PAUSE,
-        this.player.isPlaying ? PiPWindow.PiPControlStatus.PLAY : PiPWindow.PiPControlStatus.PAUSE);
+        playing ? PiPWindow.PiPControlStatus.PLAY : PiPWindow.PiPControlStatus.PAUSE);
+      console.info(`MuLi PiP control sync: playing=${playing}`);
     } catch (err) {
       // 小窗还没起来时忽略
     }
@@ -752,8 +1389,14 @@ export struct VideoPage {
   /**
    * 申请「音频播放」长时任务。
    *
-   * 进画中画后应用立刻退到后台，没有长时任务系统会挂起进程，AVPlayer 跟着停住 ——
-   * 表现就是小窗里画面冻在第一帧、声音也没了。带上长时任务进程才继续跑。
+   * 进画中画 / 退到后台后，没有长时任务系统会挂起进程，AVPlayer 跟着停住 ——
+   * 表现就是小窗里画面冻在第一帧、声音也没了，或者切到 QQ 再回来视频已经暂停。
+   *
+   * V2.1.3 修的两处：
+   * 1. 先建好并激活 AVSession 再申请长时任务 —— 系统校验「音频播放」类长时任务时要求本应用
+   *    有活跃的媒体会话，之前只申请长时任务、没有会话，校验不过（9800005），任务根本没起来；
+   * 2. 有了会话才会出现通知栏 / 播控中心的播放卡片，也就是规格里说的「长时任务卡片」。
+   *
    * 失败不阻塞：小窗照常起，只是退后台可能被挂起（部分机型还要在设置里允许后台活动）。
    */
   private async startBackgroundTask(): Promise<void> {
@@ -762,6 +1405,9 @@ export struct VideoPage {
     }
     try {
       const ctx: common.UIAbilityContext = this.context();
+      // 长时任务 + 通知栏卡片的前提：媒体会话先激活
+      await this.playbackSession.attach(ctx);
+      this.syncPlaybackSession(true);
       const want: Want = {
         bundleName: ctx.abilityInfo.bundleName,
         abilityName: ctx.abilityInfo.name
@@ -808,14 +1454,155 @@ export struct VideoPage {
     if (code === 401) {
       return '画中画参数异常';
     }
+    if (err.message.indexOf('timeout') >= 0) {
+      return '这个视频响应太慢，画中画没起来，稍后再试';
+    }
     return '画中画打开失败';
   }
 
-  /** 小窗宽高按视频比例算：高度固定 720px，宽度随比例走，避免小窗里出现黑边 */
+  /**
+   * 视频真实宽高比（宽 / 高）。
+   *
+   * 优先用系统上报的像素宽高；拿不到时退回 videoAspect —— 注意它是 **height / width**，
+   * 要取倒数（之前直接把 videoAspect 当「宽/高」乘进宽度，横屏视频就被算成了 405×720 的竖窗，
+   * 这正是「横屏进小窗后变成 9:16、上下大片黑边」的根因）。
+   */
+  private pipAspect(): number {
+    if (this.videoPixelWidth > 0 && this.videoPixelHeight > 0) {
+      return this.videoPixelWidth / this.videoPixelHeight;
+    }
+    if (this.videoAspect > 0) {
+      return 1 / this.videoAspect;
+    }
+    return 16 / 9;
+  }
+
+  /** 小窗内容宽（px）：长边固定 1280，短边由真实比例推出 */
+  /**
+   * 视频真实尺寸到手后，把画中画窗口比例对齐过来。
+   *
+   * 这一步不能省：`onVideoSize` 往往晚于「自动小窗武装」——
+   * 竖屏视频（9:16）在武装那一刻尺寸还是 0，`pipAspect()` 退回 16:9，
+   * 系统就按 1280×720 建了一个横窗，竖屏画面塞进去两侧全是黑边，
+   * 看起来就是「竖屏进小窗不显示画面」。尺寸一到就补一次，并且把当时推掉的武装补上。
+   */
+  private syncPiPSize(): void {
+    const width: number = this.pipContentWidth();
+    const height: number = this.pipContentHeight();
+    if (this.pipController !== undefined) {
+      try {
+        this.pipController.updateContentSize(width, height);
+        console.info(`MuLi PiP size synced: ${width}x${height}`);
+      } catch (err) {
+        console.warn(`MuLi PiP size sync failed: ${String(err)}`);
+      }
+    }
+    if (this.autoPiPWanted() && !this.pipAutoArmed && !this.pipActive && !this.pipStarting) {
+      this.armPiPAutoStart();
+    }
+  }
+
   private pipContentWidth(): number {
-    const aspect: number = this.videoAspect > 0 ? this.videoAspect : 16 / 9;
-    const width: number = Math.round(PIP_CONTENT_HEIGHT * aspect);
-    return width > 0 ? width : Math.round(PIP_CONTENT_HEIGHT * 16 / 9);
+    const aspect: number = this.pipAspect();
+    const width: number = aspect >= 1 ? PIP_LONG_EDGE : Math.round(PIP_LONG_EDGE * aspect);
+    // 必须对齐到偶数（V2.1.6）：9:16 竖屏原样算出来是 719x1280，
+    // 奇数宽在 YUV420 上无法对齐，实测系统既不建窗也不报错 —— 就是「竖屏进小窗没反应」。
+    return Math.max(2, Math.floor((width > 0 ? width : PIP_LONG_EDGE) / 2) * 2);
+  }
+
+  /** 小窗内容高（px）：与 pipContentWidth 成对，横屏视频得到的是「宽 > 高」的横向小窗 */
+  private pipContentHeight(): number {
+    const aspect: number = this.pipAspect();
+    const height: number = aspect >= 1 ? Math.round(PIP_LONG_EDGE / aspect) : PIP_LONG_EDGE;
+    return Math.max(2, Math.floor((height > 0 ? height : Math.round(PIP_LONG_EDGE * 9 / 16)) / 2) * 2);
+  }
+
+  /**
+   * 相对跳转：小窗「前进 / 后退 5 秒」与播控中心快进快退共用。
+   *
+   * 尾部留 800ms 余量——跳到片尾会立刻触发自动连播，用户按的是「后退」却把视频切走了。
+   */
+  private seekBy(deltaMs: number): void {
+    const total: number = this.durationMs > 0 ? this.durationMs : this.player.durationMs;
+    let target: number = Math.floor(this.positionMs + deltaMs);
+    if (target < 0) {
+      target = 0;
+    }
+    if (total > 1200 && target > total - 800) {
+      target = total - 800;
+    }
+    this.player.seek(target);
+    this.positionMs = target;
+    this.showHud(deltaMs > 0 ? `前进 ${Math.round(deltaMs / 1000)} 秒` : `后退 ${Math.round(-deltaMs / 1000)} 秒`);
+    this.syncPlaybackSession(true);
+  }
+
+  /**
+   * 把当前播放状态推给播控中心 / 通知栏（V2.1.3）。
+   *
+   * 进度回调每秒一次，所以 force=false 时按 1 秒节流；播放 / 暂停 / 切集这类「一次性事件」
+   * 必须 force=true —— 否则刚拖完进度又立刻暂停，被节流吞掉的那次推送会让播控卡片一直显示「播放中」。
+   * 会话建不起来（机型不支持 AVSession）时静默跳过，播放本身不受影响。
+   */
+  private async syncPlaybackSession(force: boolean): Promise<void> {
+    if (this.videoParam.bvid.length === 0) {
+      return;
+    }
+    if (!force && Date.now() - this.sessionSyncedAt < 900) {
+      return;
+    }
+    this.sessionSyncedAt = Date.now();
+    const ctx: common.UIAbilityContext = this.context();
+    const attached: boolean = await this.playbackSession.attach(ctx);
+    if (!attached) {
+      return;
+    }
+    const snapshot: PlaybackSnapshot = new PlaybackSnapshot();
+    snapshot.assetId = this.videoParam.bvid;
+    snapshot.title = this.detail.title;
+    snapshot.artist = this.detail.authorName;
+    snapshot.cover = this.detail.cover;
+    snapshot.playing = this.player.isPlaying;
+    snapshot.positionMs = this.positionMs > 0 ? this.positionMs : this.player.positionMs;
+    snapshot.durationMs = this.durationMs > 0 ? this.durationMs : this.player.durationMs;
+    snapshot.width = this.videoPixelWidth;
+    snapshot.height = this.videoPixelHeight;
+    await this.playbackSession.sync(snapshot);
+  }
+
+  /** 播控中心的播放 / 暂停 / 停止 / 跳转 / 切集指令接线 */
+  private bindPlaybackSession(): void {
+    this.playbackSession.onPlay = () => {
+      this.player.play();
+      this.syncPlaybackSession(true);
+    };
+    this.playbackSession.onPause = () => {
+      this.player.pause();
+      this.syncPlaybackSession(true);
+    };
+    this.playbackSession.onStop = () => {
+      this.player.pause();
+      this.syncPlaybackSession(true);
+    };
+    this.playbackSession.onSeek = (ms: number) => {
+      this.player.seek(Math.max(0, ms));
+      this.positionMs = Math.max(0, ms);
+      this.syncPlaybackSession(true);
+    };
+    this.playbackSession.onFastForward = (deltaMs: number) => {
+      this.seekBy(deltaMs);
+    };
+    this.playbackSession.onRewind = (deltaMs: number) => {
+      this.seekBy(-deltaMs);
+    };
+    this.playbackSession.onNext = () => {
+      this.playRandomNext();
+      this.syncPlaybackSession(true);
+    };
+    this.playbackSession.onPrevious = () => {
+      this.playRandomNext();
+      this.syncPlaybackSession(true);
+    };
   }
 
   /**
@@ -947,6 +1734,147 @@ export struct VideoPage {
     await this.loadDetail();
     this.showControls();
     this.applyFocusComment();
+    this.applyFocusReply();
+  }
+
+  /**
+   * 消息中心点「回复我的 / 收到的赞」进来：落到评论区并定位到那条评论（V2.1.4）。
+   *
+   * 消息页已经把顶层评论 rpid 放进 focusRpid（root_id 优先，其次 source_id / native_uri），
+   * 这里等播放页与评论都就绪后消费一次，之后清空参数，避免返回再进来又跳一次。
+   */
+  private applyFocusReply(): void {
+    const rpid: string = this.videoParam.focusRpid;
+    if (rpid.length === 0) {
+      return;
+    }
+    const sub: string = this.videoParam.focusSubRpid;
+    const alt: string = this.videoParam.focusAltRpid;
+    this.videoParam.focusRpid = '';
+    this.videoParam.focusSubRpid = '';
+    this.videoParam.focusAltRpid = '';
+    console.info(`MuLiVideo locate from message: rpid=${rpid} alt=${alt} sub=${sub}`);
+    setTimeout(() => {
+      if (this.infoTabIndex !== 1) {
+        this.switchTab(1);
+      }
+      this.locateComment(rpid, sub, alt);
+    }, 320);
+  }
+
+  /**
+   * 在评论区定位一条评论。
+   *
+   * 评论区是「顶层评论」的列表，所以先把 rpid 归到它所属的那一层（CommentService.focus），
+   * 再看这一层在不在已加载的列表里：
+   * - 在 → 直接滚到它并高亮；
+   * - 不在（可能在后面的页 / 已被压到列表深处）→ 把这条插到列表最前面，保证一定能看到；
+   * - 接口拿不到（已删除 / 风控）→ 换备选 id 再试一次，都失败才提示，不硬造一条假评论。
+   *
+   * V2.1.5：消息里的 id 有三个（root / source / target），语义不完全一样，
+   * 单个 id 查不到是常态；这里按「主候选 → 备选候选」依次 resolve，
+   * 并且滚动改成带重试（列表重建的第一帧 scrollToIndex 会被丢掉，之前只试一次就放弃）。
+   */
+  private async locateComment(rootRpid: string, subRpid: string, altRpid: string = ''): Promise<void> {
+    if (!this.commentLoaded) {
+      await this.loadComments(true);
+    }
+    let resolved: string = '';
+    let target: VideoComment | undefined = this.comments.find((c: VideoComment) => c.rpid === rootRpid);
+    if (target !== undefined) {
+      resolved = rootRpid;
+    } else {
+      const candidates: Array<string> = altRpid.length > 0 ? [rootRpid, altRpid] : [rootRpid];
+      for (let i = 0; i < candidates.length; i++) {
+        const candidate: string = candidates[i];
+        if (candidate.length === 0) {
+          continue;
+        }
+        const inList: VideoComment | undefined =
+          this.comments.find((c: VideoComment) => c.rpid === candidate);
+        if (inList !== undefined) {
+          target = inList;
+          resolved = candidate;
+          break;
+        }
+        let fetched: VideoComment | null = null;
+        try {
+          fetched = await CommentService.focus(this.detail.aid, candidate);
+        } catch (err) {
+          fetched = null;
+        }
+        console.info(`MuLiVideo locate try rpid=${candidate} hit=${fetched !== null}`);
+        if (fetched === null) {
+          continue;
+        }
+        CommentService.resolveReplyTargets(fetched.preview, fetched);
+        this.pinnedComment = fetched;
+        this.comments = this.withPinned(this.comments);
+        target = fetched;
+        resolved = candidate;
+        break;
+      }
+    }
+    if (target === undefined || resolved.length === 0) {
+      this.toast('这条评论可能已被删除');
+      return;
+    }
+    console.info(`MuLiVideo locate done rpid=${resolved} user=${target.name} text=${target.message.slice(0, 24)}`);
+    this.scrollToComment(resolved);
+    this.focusedRpid = resolved;
+    // 提示条：只高亮不解释的话，用户滚了一下就不知道自己在看哪条（高亮 8 秒，够读完一条）
+    this.toast(`已定位到 ${target.name} 的评论`);
+    setTimeout(() => {
+      if (this.focusedRpid === resolved) {
+        this.focusedRpid = '';
+      }
+    }, 8000);
+    // 消息指向的是楼中楼里的某条回复：顺带把这层展开，用户能一眼看到是谁回的
+    if (subRpid.length > 0) {
+      if (target !== undefined && this.expandedRpid !== target.rpid) {
+        this.toggleSub(target);
+      }
+    }
+  }
+
+  /**
+   * 把某条评论滚到顶部并重试。
+   *
+   * 评论区在切 tab 之后会重建，第一帧调用 scrollToIndex 常常「调用成功但没动」；
+   * 之前只延时 120ms 调一次，失败就只剩高亮，看起来就是「没定位到」。
+   */
+  private scrollToComment(rpid: string): void {
+    let attempt: number = 0;
+    const tick = (): void => {
+      attempt++;
+      const index: number = this.comments.findIndex((c: VideoComment) => c.rpid === rpid);
+      if (index < 0) {
+        return;
+      }
+      try {
+        // 列表第 0 项是评论头（排序 / 条数），所以 +1；对齐到顶部，别只保证「露出来」
+        this.commentScroller.scrollToIndex(index + 1, true, ScrollAlign.START);
+        console.info(`MuLiVideo locate scroll rpid=${rpid} index=${index} attempt=${attempt}`);
+      } catch (err) {
+        console.warn(`MuLiVideo locate scroll failed: ${String(err)}`);
+      }
+      if (attempt < 3) {
+        setTimeout(tick, 320);
+      }
+    };
+    setTimeout(tick, 140);
+    // 评论列表通常 0.5~1s 才回来，回来后会整体刷新一次位置：再补两枪，别只在首帧滚
+    setTimeout(() => {
+      const index: number = this.comments.findIndex((c: VideoComment) => c.rpid === rpid);
+      if (index < 0) {
+        return;
+      }
+      try {
+        this.commentScroller.scrollToIndex(index + 1, true, ScrollAlign.START);
+      } catch (err) {
+        // 列表还在重建时忽略
+      }
+    }, 1200);
   }
 
   /**
@@ -1027,6 +1955,12 @@ export struct VideoPage {
 
   aboutToDisappear(): void {
     this.stopDanmakuLoop();
+    this.clearHiddenWatchdog();
+    this.stopZombieWatch();
+    // 撤销播放守卫的登记：本页的播放器马上要释放，回调里引用的对象也会失效
+    PlaybackGuard.release(this.playbackOwner);
+    this.playbackOwner = '';
+    PiPRegistry.release(this.pipPageId);
     if (this.controlTimer !== -1) {
       clearTimeout(this.controlTimer);
       this.controlTimer = -1;
@@ -1047,12 +1981,22 @@ export struct VideoPage {
       } catch (err) {
         // 监听已被系统回收时忽略
       }
+      // 撤掉系统侧的自动进小窗：否则页面走了，退桌面仍会弹一个没有主的空小窗
+      try {
+        ctrl.setAutoStartEnabled(false);
+      } catch (err) {
+        // 控制器已失效时忽略
+      }
       ctrl.stopPiP().catch((err: Error) => {
         console.warn(`MuLi PiP release failed: ${err.message}`);
       });
     }
+    // 页面都没了，先把系统侧的「自动进小窗」撤掉，再收长时任务
+    this.disarmPiPAutoStart();
     // 长时任务与播放页同寿命：页面走了必须停，否则通知栏会留一条「后台播放中」
     this.stopBackgroundTask();
+    // 播控中心 / 通知栏的卡片跟着页面一起收掉
+    this.playbackSession.release();
     if (this.prefs.continuePlay && this.videoParam.bvid.length > 0 && this.positionMs > 0) {
       PlayerPrefs.saveProgress(this.context(), this.videoParam.bvid, this.positionMs);
     }
@@ -1098,13 +2042,16 @@ export struct VideoPage {
     this.resetComments();
     // 换视频：弹幕列表 / 时钟 / 点赞态都属于上一条，先全部清掉再按新视频拉
     this.resetDanmaku();
+    this.audioFallbackTried = false;
+    // 换视频了：上一条被定位的评论不该再贴在新视频的评论列表里
+    this.pinnedComment = null;
     this.liked = false;
     this.likeCount = 0;
     this.likeTextUi = '';
     this.favored = false;
     try {
       const warm: PortraitPrefetch | null = prefetched !== undefined ? prefetched : null;
-      if (warm !== null && warm.param.bvid === this.videoParam.bvid && warm.url.length > 0) {
+      if (warm !== null && warm.param.bvid === this.videoParam.bvid && warm.source.url.length > 0) {
         const ready: VideoDetail = warm.detail;
         this.detail = ready;
         this.videoParam.bvid = ready.bvid;
@@ -1115,7 +2062,7 @@ export struct VideoPage {
         this.likeCount = ready.likeCount;
         this.syncLikeText();
         this.loading = false;
-        await this.player.setSource(warm.url);
+        await this.player.setSource(warm.source.url, warm.source.audioUrl);
         this.waitForSurface();
         this.loadAuthorStat(ready.authorMid);
         this.loadRecommendList(ready.bvid);
@@ -1158,11 +2105,29 @@ export struct VideoPage {
     }
   }
 
-  private async loadPlayUrl(): Promise<void> {
+  /** DASH 音轨不可用时的回落：重新取单文件 mp4，尽量保持在原进度 */
+  private async fallbackToSingleFile(): Promise<void> {
+    const position: number = this.positionMs;
     try {
       const url: string = await VideoService.playUrl(
         this.videoParam.bvid, this.videoParam.cid, this.videoParam.aid, this.prefs.quality);
       await this.player.setSource(url);
+      if (position > 1000) {
+        this.player.seek(position);
+      }
+    } catch (err) {
+      console.warn(`MuLiVideo single-file fallback failed: ${String(err)}`);
+    }
+  }
+
+  private async loadPlayUrl(): Promise<void> {
+    try {
+      // V2.1.5：走 playSource —— 优先 DASH（视频轨 + 音轨），拿不到再回落单文件 mp4。
+      // 之前一律单文件，服务端对未开大会员的账号基本只回 360P / 480P，设置里选 1080P 也没用。
+      const source: PlaySource = await VideoService.playSource(
+        this.videoParam.bvid, this.videoParam.cid, this.videoParam.aid, this.prefs.quality);
+      console.info(`MuLiVideo playing source q=${source.quality}(${source.qualityText()}) audio=${source.audioUrl.length > 0}`);
+      await this.player.setSource(source.url, source.audioUrl);
       // XComponent 的 onLoad 在部分机型/时序下不触发，这里补一个兜底轮询
       this.waitForSurface();
     } catch (err) {
@@ -1664,6 +2629,40 @@ export struct VideoPage {
     return this.danmakuRatio;
   }
 
+  /**
+   * 算出当前显示区域对应的轨道几何（spawn 与逐帧绘制共用同一套，避免两处算出来的行高不一致）。
+   *
+   * 关键改动：轨道数按区域高度**均分**（round 而不是 floor），
+   * 这样 25% 这种小区域也能分出 2~3 条轨道，弹幕铺满整段区域；
+   * 轨道高 = 区域高 / 轨道数，所以「轨道数 × 轨道高」正好等于用户选的显示区域高度。
+   */
+  private danmakuLayout(): DanmakuLayout {
+    const size: number = this.prefs.danmakuSize > 0 ? this.prefs.danmakuSize : 18;
+    // 单条弹幕的行高下限：字号 × 1.6（含上下留白），太小会上下贴字
+    const baseLane: number = Math.max(18, Math.round(size * 1.6));
+    let ratio: number = this.prefs.danmakuArea;
+    if (!(ratio > 0)) {
+      ratio = 1;
+    }
+    if (ratio > 1) {
+      ratio = 1;
+    }
+    const topPad: number = this.danmakuTopPad();
+    const usable: number = Math.max(baseLane, this.danmakuHeight - topPad);
+    // 至少留一条轨道的高度：25% 在矮画面上也不至于算出 0 条
+    const band: number = Math.max(baseLane, usable * ratio);
+    let lanes: number = Math.round(band / baseLane);
+    if (lanes < 1) {
+      lanes = 1;
+    }
+    const layout: DanmakuLayout = new DanmakuLayout();
+    layout.top = topPad;
+    layout.height = band;
+    layout.lanes = lanes;
+    layout.laneHeight = band / lanes;
+    return layout;
+  }
+
   /** 按轨道分配位置；轨道全被占就丢弃这一条（弹幕海的正常处理方式） */
   private spawnDanmaku(item: DanmakuItem, now: number): void {
     if (this.danmakuActive.length >= DANMAKU_MAX_ACTIVE) {
@@ -1677,11 +2676,8 @@ export struct VideoPage {
       return;
     }
     const size: number = this.prefs.danmakuSize > 0 ? this.prefs.danmakuSize : 18;
-    const laneHeight: number = Math.max(18, Math.round(size * 1.6));
-    const ratio: number = this.prefs.danmakuArea > 0 ? this.prefs.danmakuArea : 1;
-    const topPad: number = this.danmakuTopPad();
-    const usable: number = Math.max(laneHeight, this.danmakuHeight - topPad);
-    const lanes: number = Math.max(1, Math.floor(usable * ratio / laneHeight));
+    const layout: DanmakuLayout = this.danmakuLayout();
+    const lanes: number = layout.lanes;
     this.ensureDanmakuLanes(lanes);
     const fixed: boolean = item.mode === 4 || item.mode === 5;
     const pixelRatio: number = this.danmakuPixelRatio();
@@ -1747,7 +2743,13 @@ export struct VideoPage {
       return;
     }
     const ctx: CanvasRenderingContext2D = this.danmakuCtx;
-    ctx.clearRect(0, 0, this.danmakuWidth, this.danmakuHeight);
+    // onAreaChange 报的是 vp，但 Canvas 的绘制坐标是物理像素 px。
+    // 之前拿 vp 当 px 用，弹幕实际只在画布左侧 1/密度（约 1/3 屏宽）内走完全程，
+    // 看着就是「飘到左边一半就没了」。这里统一换算成 px：clearRect、x/y、字号都在同一坐标系。
+    const ratio: number = this.danmakuPixelRatio();
+    const canvasW: number = this.danmakuWidth * ratio;
+    const canvasH: number = this.danmakuHeight * ratio;
+    ctx.clearRect(0, 0, canvasW, canvasH);
     const now: number = this.danmakuNow();
     if (!this.prefs.danmakuOn) {
       if (this.danmakuWasOn) {
@@ -1771,14 +2773,15 @@ export struct VideoPage {
       return;
     }
     const size: number = this.prefs.danmakuSize > 0 ? this.prefs.danmakuSize : 18;
-    const laneHeight: number = Math.max(18, Math.round(size * 1.6));
+    // 轨道几何与 spawn 共用同一套算法：显示区域均分后行高、轨道数一起变，不再两处各算一遍
+    const layout: DanmakuLayout = this.danmakuLayout();
+    const laneHeight: number = layout.laneHeight;
     const opacity: number = this.prefs.danmakuOpacity > 0 ? this.prefs.danmakuOpacity : 1;
-    const topPad: number = this.danmakuTopPad();
-    const ratio: number = this.danmakuPixelRatio();
+    // ratio / canvasW / canvasH 已在上面按 px 换算好，这里别重复声明。
     ctx.font = `${Math.round(size * ratio)}px sans-serif`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.lineWidth = Math.max(1.2, size / 10);
+    ctx.lineWidth = Math.max(1.2, size / 10) * ratio;
     ctx.strokeStyle = 'rgba(0,0,0,0.55)';
     const alive: Array<ActiveDanmaku> = [];
     for (let i = 0; i < this.danmakuActive.length; i++) {
@@ -1787,25 +2790,44 @@ export struct VideoPage {
         continue;
       }
       const progress: number = (now - bullet.bornMs) / bullet.durationMs;
-      if (progress >= 1.02 || progress < -0.5) {
+      if (progress >= 1 || progress < -0.5) {
         continue;
       }
       const p: number = Math.max(0, Math.min(1, progress));
-      const x: number = bullet.fixed
-        ? (this.danmakuWidth - bullet.width) / 2
-        : this.danmakuWidth - (this.danmakuWidth + bullet.width) * p;
+      /**
+       * 滚动弹幕的横坐标：从右侧完整划进、最后一个字平缓划过最左侧后整条出画。
+       *
+       * 坐标一律用 px（上面已换算）。此前把 vp 宽度直接当 px 用，弹幕只走了画布左侧
+       * 约 1/密度那段就到边界、被 progress>=1 丢掉，看着像「飘到左边一半自己消失」。
+       * 现在 x 从 canvasW（右边界外）匀速走到 -(bullet.width*ratio)（整条出左边界），
+       * 最后一个字是慢慢划出去的，不做逐字渐隐。
+       */
+      const textW: number = bullet.width * ratio;
+      const x: number = bullet.fixed ? 0 : canvasW - (canvasW + textW) * p;
       const y: number = bullet.fromBottom
-        ? this.danmakuHeight - (bullet.lane + 1) * laneHeight + 3
-        : topPad + bullet.lane * laneHeight + 3;
+        ? canvasH - (bullet.lane + 1) * laneHeight * ratio + 3 * ratio
+        : (layout.top + bullet.lane * laneHeight) * ratio + 3 * ratio;
+      // 顶部 / 底部固定弹幕停留到尾巴时整条淡出（它不出画，不淡会「啪」地消失）
       let fade: number = 1;
       if (bullet.fixed && p > 0.82) {
         fade = Math.max(0, (1 - p) / 0.18);
       }
       ctx.globalAlpha = Math.max(0, Math.min(1, opacity * fade));
       // 先描边再填充：浅色弹幕压在亮画面上也能看清
-      ctx.strokeText(bullet.text, x, y);
-      ctx.fillStyle = bullet.color;
-      ctx.fillText(bullet.text, x, y);
+      if (bullet.fixed) {
+        // 固定弹幕必须真居中：按文本中心对齐画布中线，不再依赖「画布宽 - 量出的文本宽」的估算
+        // （之前偏右就是因为宽度估算与实际绘制宽度有差，误差全跑到了右边）
+        ctx.textAlign = 'center';
+        const centerX: number = canvasW / 2;
+        ctx.strokeText(bullet.text, centerX, y);
+        ctx.fillStyle = bullet.color;
+        ctx.fillText(bullet.text, centerX, y);
+        ctx.textAlign = 'left';
+      } else {
+        ctx.strokeText(bullet.text, x, y);
+        ctx.fillStyle = bullet.color;
+        ctx.fillText(bullet.text, x, y);
+      }
       alive.push(bullet);
     }
     this.danmakuActive = alive;
@@ -2208,6 +3230,34 @@ export struct VideoPage {
   }
 
   /** 载入评论：reset = true 从第一页重来，否则续接游标 */
+  /**
+   * 把消息定位到的那条评论贴回列表首位（V2.1.6）。
+   *
+   * 已存在就把它挪到最前（而不是复制一份），不存在才插入。
+   */
+  private withPinned(list: Array<VideoComment>): Array<VideoComment> {
+    const pinned: VideoComment | null = this.pinnedComment;
+    if (pinned === null) {
+      return list;
+    }
+    const out: Array<VideoComment> = [];
+    let found: boolean = false;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].rpid === pinned.rpid) {
+        if (!found) {
+          out.push(list[i]);
+          found = true;
+        }
+        continue;
+      }
+      out.push(list[i]);
+    }
+    if (!found) {
+      out.unshift(pinned);
+    }
+    return out;
+  }
+
   private async loadComments(reset: boolean): Promise<void> {
     if (this.commentsLoading) {
       return;
@@ -2228,13 +3278,13 @@ export struct VideoPage {
       this.commentCursor = feed.cursor;
       this.commentEnd = feed.isEnd || feed.items.length === 0;
       if (reset) {
-        this.comments = items;
+        this.comments = this.withPinned(items);
       } else {
         const merged: Array<VideoComment> = this.comments.slice();
         for (let i = 0; i < items.length; i++) {
           merged.push(items[i]);
         }
-        this.comments = merged;
+        this.comments = this.withPinned(merged);
       }
     } catch (err) {
       this.commentsError = err instanceof Error ? err.message : '评论加载失败';
@@ -2816,15 +3866,15 @@ export struct VideoPage {
         return;
       }
       const cid: number = info.cid > 0 ? info.cid : picked.cid;
-      const url: string = await VideoService.playUrl(info.bvid, cid, info.aid, this.prefs.quality);
-      if (url.length === 0) {
+      const source: PlaySource = await VideoService.playSource(info.bvid, cid, info.aid, this.prefs.quality);
+      if (source.url.length === 0) {
         return;
       }
       // 期间可能已经退出连播 / 已经切走：目标还成立才收下
       if (!this.portraitMode || this.fullscreen || this.portraitPrefetch !== null) {
         return;
       }
-      this.portraitPrefetch = new PortraitPrefetch(new VideoOpenParam(info.bvid, info.aid, cid), info, url);
+      this.portraitPrefetch = new PortraitPrefetch(new VideoOpenParam(info.bvid, info.aid, cid), info, source);
       this.portraitPrefetchBvid = info.bvid;
       this.portraitNextCover = info.cover;
     } catch (err) {
@@ -3007,7 +4057,7 @@ export struct VideoPage {
       if (!this.portraitMode && this.pathStack !== undefined) {
         // 横屏：压一个新播放页，覆盖在当前视频上——返回就能回到上一条，不会直接退到首页
         this.holdSpeedActive = false;
-        this.pathStack.pushPathByName('video', new VideoOpenParam(picked.bvid, picked.aid, picked.cid));
+        this.pushChild('video', new VideoOpenParam(picked.bvid, picked.aid, picked.cid));
         return;
       }
       // 竖屏连播：先把目标封面挂到切换垫层上，即使取流慢也不会是一屏纯黑
@@ -3029,7 +4079,7 @@ export struct VideoPage {
     }
     this.holdSpeedActive = false;
     if (!this.portraitMode && this.pathStack !== undefined) {
-      this.pathStack.pushPathByName('video', new VideoOpenParam(card.bvid, card.aid, card.cid));
+      this.pushChild('video', new VideoOpenParam(card.bvid, card.aid, card.cid));
       return;
     }
     this.briefExpanded = false;
@@ -4001,18 +5051,12 @@ export struct VideoPage {
   @Builder
   portraitSettingsSheet() {
     Column() {
+      // 只留标题：V2.1.3 按规格去掉右上角关闭按钮，收起靠下拉手势 / 点面板外空白
       Row() {
         Text('播放设置')
           .fontSize(17)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_primary'))
-        Blank()
-        SymbolGlyph($r('sys.symbol.xmark_circle_fill'))
-          .fontSize(20)
-          .fontColor([$r('app.color.text_tertiary')])
-          .onClick(() => {
-            this.closeSheet();
-          })
       }
       .width('100%')
       .height(40)
@@ -4505,7 +5549,7 @@ export struct VideoPage {
       return;
     }
     if (this.pathStack !== undefined) {
-      this.pathStack.pushPathByName('user', new UserOpenParam(this.detail.authorMid));
+      this.pushChild('user', new UserOpenParam(this.detail.authorMid));
     }
   }
 
@@ -5156,6 +6200,10 @@ export struct VideoPage {
         .strokeWidth(0.5)
     }
     .width('100%')
+    // 从消息中心定位过来的这条评论高亮一会儿，方便一眼找到（3.6 秒后由 focusedRpid 自动清掉）
+    .backgroundColor(this.focusedRpid === item.rpid ? $r('app.color.brand_tint') : Color.Transparent)
+    .borderRadius(this.focusedRpid === item.rpid ? 10 : 0)
+    .padding({ left: this.focusedRpid === item.rpid ? 8 : 0, right: this.focusedRpid === item.rpid ? 8 : 0 })
     // 长按整条评论：底部弹出「复制 / 分享 / 举报 / 删除(删隐)」
     .gesture(LongPressGesture({ repeat: false, duration: 420 })
       .onAction(() => {
@@ -6010,6 +7058,7 @@ export struct VideoPage {
       }
       .width('100%')
       .height('100%')
+      .id(PAGE_ROOT_ID)
       // 底部弹层统一交给系统半模态（评论长按 / 收藏夹 / 播放设置）：
       // 系统自带下滑关闭、点蒙层关闭、返回键关闭与圆角阴影，不需要自己铺遮罩。
       .bindSheet($$this.sheetVisible, this.sheetContent(), {
@@ -6059,18 +7108,45 @@ export struct VideoPage {
     .onHidden(() => {
       // 进画中画时页面同样会 hidden：小窗里画面还得继续，不能在这儿暂停
       if (this.pipActive) {
+        this.pageVisible = false;
         return;
       }
-      if (this.playing) {
+      if (this.pushedChild) {
+        // 被本页压栈的下一页盖住（推荐视频 / 随机连播 / UP 主页）：
+        // 暂停，并把「自动进小窗」撤掉 —— 否则旧页面虽然已经不可见，
+        // 系统仍会在退到桌面时把它拉进小窗，用户看到的就是「明明在播 B，小窗里却是 A」。
+        this.pushedChild = false;
+        this.pageVisible = false;
+        this.disarmPiPAutoStart();
+        // 一律按播放器真实状态停：@State 里的 playing 有可能没跟上，
+        // 一旦漏停，被盖住的这一路就会在下面继续出声（两段视频同时播的另一个来源）
+        if (this.player.isPlaying) {
+          this.pausedForPush = true;
+        }
         this.player.pause();
-        this.pausedForPush = true;
+        return;
       }
+      /**
+       * 走到这里说明不是本页压的栈 —— 那是应用退到桌面 / 切到别的应用（NavDestination 的
+       * onHidden 对这两种情况一视同仁）。此时**不能**暂停，也**不能**撤掉自动小窗的登记：
+       * 一撤系统就不拉小窗了，一暂停小窗里就是冻住的一帧 —— 这正是「退到桌面画中画起不来」的根因。
+       */
+      this.appInBackground = true;
+      this.armHiddenWatchdog();
     })
     .onShown(() => {
+      this.pushedChild = false;
+      this.appInBackground = false;
+      this.pageVisible = true;
+      this.clearHiddenWatchdog();
+      // 回到栈顶就接管播放权：万一下面那一路还留着，这里一并按住
+      this.claimPlayback();
       if (this.pausedForPush) {
         this.pausedForPush = false;
         this.player.play();
       }
+      // 回到栈顶：按当前设置重新登记自动进小窗（设置里关掉时 armPiPAutoStart 自己会跳过）
+      this.armPiPAutoStart();
     })
     // 整页铺到屏幕上下沿：NavDestination 默认把状态栏和手势条两条让出来，
     // 露出的是窗口底色（#F5F6F7），上下各一条「白边」。这里让布局忽略安全区，

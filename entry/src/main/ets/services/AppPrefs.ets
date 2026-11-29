@@ -46,6 +46,23 @@ export class AppPrefs {
   static readonly KEY_SHOW_IP: string = 'muli_showIpLocation';
   /** 动态页顶部快捷 UP 主入口行数：0 = 1 行，1 = 2 行 */
   static readonly KEY_DYN_QUICK_ROWS: string = 'muli_dynQuickRows';
+  /** 推荐流是否过滤直播卡（默认关；开启后 goto=live 的卡片不混入首页推荐） */
+  static readonly KEY_REC_HIDE_LIVE: string = 'muli_recHideLive';
+
+  /**
+   * 画中画四项（V2.1.3）。
+   *
+   * 「我的 - 设置 - 播放器」与播放区「设置 - 画中画」读写同一批 key，
+   * 因此两处永远同步：一处改动，另一处的开关即时跟着变。
+   */
+  /** 后台画中画总开关：关闭后既不手动进小窗，也不自动进小窗 */
+  static readonly KEY_PIP_ENABLED: string = 'muli_pipEnabled';
+  /** 回到桌面 / 切换应用时自动进小窗（关闭时只能手动点小窗按钮） */
+  static readonly KEY_PIP_AUTO_ENTER: string = 'muli_pipAutoEnter';
+  /** 进出画中画都不自动暂停（关闭则进小窗、退小窗时都把视频停住） */
+  static readonly KEY_PIP_KEEP_PLAYING: string = 'muli_pipKeepPlaying';
+  /** 画中画里显示弹幕（关闭则小窗只有画面） */
+  static readonly KEY_PIP_DANMAKU: string = 'muli_pipDanmaku';
 
   /** 默认启动页候选：与底部栏版块一一对应，番剧暂未建版块 */
   static readonly START_TAB_LABELS: Array<string> = ['首页', '动态', '番剧', '热门', '直播'];
@@ -63,8 +80,14 @@ export class AppPrefs {
   static readonly TOP_INSET_LABELS: Array<string> = ['黑色', '白色'];
   /** 动态页快捷 UP 主入口行数候选（下标即存储值） */
   static readonly DYN_QUICK_ROW_LABELS: Array<string> = ['1 行', '2 行'];
-  /** 每行快捷入口放几个头像（1 行 4 个 / 2 行 8 个） */
-  static readonly DYN_QUICK_PER_ROW: number = 4;
+  /**
+   * 动态页快捷入口单次拉取多少个 UP 主（V2.1.3）。
+   *
+   * 旧版用「每行 4 个 × 行数」当硬上限，横向最多只能看到 4 / 8 个头像；
+   * 现在横向 Scroll 不限制列数，可一直往右滑，这里只约束单次请求量，
+   * 避免一次拉取过多头像（行数只决定每列叠几个头像，不再决定列数）。
+   */
+  static readonly DYN_QUICK_FETCH_LIMIT: number = 40;
 
   /** 启动时把磁盘设置灌进 AppStorage（默认值先写，磁盘值覆盖） */
   static async load(context: common.UIAbilityContext): Promise<void> {
@@ -88,6 +111,11 @@ export class AppPrefs {
       AppStorage.setOrCreate(AppPrefs.KEY_LIST_TAP_REFRESH, store.getSync('list_tap_refresh', false) as boolean);
       AppStorage.setOrCreate(AppPrefs.KEY_SHOW_IP, store.getSync('show_ip_location', true) as boolean);
       AppStorage.setOrCreate(AppPrefs.KEY_DYN_QUICK_ROWS, store.getSync('dyn_quick_rows', 0) as number);
+      AppStorage.setOrCreate(AppPrefs.KEY_REC_HIDE_LIVE, store.getSync('rec_hide_live', false) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_PIP_ENABLED, store.getSync('pip_enabled', true) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_PIP_AUTO_ENTER, store.getSync('pip_auto_enter', false) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_PIP_KEEP_PLAYING, store.getSync('pip_keep_playing', true) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_PIP_DANMAKU, store.getSync('pip_danmaku', false) as boolean);
     } catch (err) {
       console.warn(`MuLiAppPrefs load failed: ${String(err)}`);
     }
@@ -112,6 +140,11 @@ export class AppPrefs {
     AppStorage.setOrCreate(AppPrefs.KEY_LIST_TAP_REFRESH, false);
     AppStorage.setOrCreate(AppPrefs.KEY_SHOW_IP, true);
     AppStorage.setOrCreate(AppPrefs.KEY_DYN_QUICK_ROWS, 0);
+    AppStorage.setOrCreate(AppPrefs.KEY_REC_HIDE_LIVE, false);
+    AppStorage.setOrCreate(AppPrefs.KEY_PIP_ENABLED, true);
+    AppStorage.setOrCreate(AppPrefs.KEY_PIP_AUTO_ENTER, false);
+    AppStorage.setOrCreate(AppPrefs.KEY_PIP_KEEP_PLAYING, true);
+    AppStorage.setOrCreate(AppPrefs.KEY_PIP_DANMAKU, false);
   }
 
   static async save(context: common.UIAbilityContext, key: string, value: number | boolean | string): Promise<void> {
@@ -159,6 +192,16 @@ export class AppPrefs {
         return 'show_ip_location';
       case AppPrefs.KEY_DYN_QUICK_ROWS:
         return 'dyn_quick_rows';
+      case AppPrefs.KEY_REC_HIDE_LIVE:
+        return 'rec_hide_live';
+      case AppPrefs.KEY_PIP_ENABLED:
+        return 'pip_enabled';
+      case AppPrefs.KEY_PIP_AUTO_ENTER:
+        return 'pip_auto_enter';
+      case AppPrefs.KEY_PIP_KEEP_PLAYING:
+        return 'pip_keep_playing';
+      case AppPrefs.KEY_PIP_DANMAKU:
+        return 'pip_danmaku';
       default:
         return key;
     }
@@ -232,9 +275,13 @@ export class AppPrefs {
     return AppPrefs.DYN_QUICK_ROW_LABELS[index];
   }
 
-  /** 快捷入口总容量 = 行数 × 每行个数 */
-  static dynQuickCapacity(index: number): number {
-    const rows: number = index === 1 ? 2 : 1;
-    return rows * AppPrefs.DYN_QUICK_PER_ROW;
+  /**
+   * 动态页快捷入口单次拉取上限。
+   *
+   * V2.1.3 起横向列数不再受限（可一直右滑），容量概念只剩「一次拉多少」，
+   * 因此不再与行数相乘；原 dynQuickCapacity(index) 已移除，改由本函数提供上限。
+   */
+  static dynQuickFetchLimit(): number {
+    return AppPrefs.DYN_QUICK_FETCH_LIMIT;
   }
 }

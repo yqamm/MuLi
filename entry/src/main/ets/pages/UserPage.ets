@@ -1,3 +1,4 @@
+import { pushParamPage } from '../common/AppNav';
 import {
   BOTTOM_PAD_LG, BOTTOM_PAD_PHONE, CARD_RADIUS, MINE_AVATAR_SIZE, MINE_COVER_HEIGHT, PAGE_PADDING,
   TITLE_BAR_HEIGHT
@@ -1028,7 +1029,7 @@ export struct UserPage {
     }
     const param: VideoOpenParam = new VideoOpenParam(video.bvid, video.aid, video.cid);
     param.focusComment = true;
-    this.pathStack.pushPathByName('video', param);
+    pushParamPage(this.pathStack, 'video', param);
   }
 
   /** 点赞：先乐观更新，失败回滚（未登录直接提示） */
@@ -1106,7 +1107,7 @@ export struct UserPage {
     if (this.pathStack === undefined || card.bvid.length === 0) {
       return;
     }
-    this.pathStack.pushPathByName('video', new VideoOpenParam(card.bvid, card.aid, card.cid));
+    pushParamPage(this.pathStack, 'video', new VideoOpenParam(card.bvid, card.aid, card.cid));
   }
 
   build() {

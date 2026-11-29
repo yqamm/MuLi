@@ -1,13 +1,27 @@
-import { BOTTOM_PAD_LG, BOTTOM_PAD_PHONE, CHANNEL_STRIP_HEIGHT, PAGE_PADDING } from '../common/DesignSpec';
+import {
+  BOTTOM_PAD_LG, BOTTOM_PAD_PHONE, CHANNEL_STRIP_HEIGHT, PAGE_PADDING, TAB_BAR_BOTTOM_MARGIN, TAB_BAR_HEIGHT
+} from '../common/DesignSpec';
+import { pushParamPage } from '../common/AppNav';
 import { Channel, ChannelRegistry } from '../model/ChannelRegistry';
-import { VideoCard, VideoOpenParam } from '../model/BiliModels';
+import { UserOpenParam, VideoCard, VideoOpenParam, emptyVideoCard } from '../model/BiliModels';
 import { RecommendService } from '../services/RecommendService';
 import { AppPrefs } from '../services/AppPrefs';
+import { LibraryService } from '../services/LibraryService';
+import { InteractiveService } from '../services/InteractiveService';
+import { BiliHttp } from '../services/BiliHttp';
 import { VideoCardView } from '../components/VideoCardView';
+import { MenuActionItem, MenuTextRow } from '../components/VideoActionMenu';
+import { CardMenuBus, CardMenuSpec } from '../common/CardMenuBus';
 import { ListFooter, StateView } from '../components/StateView';
 import { PlaceholderPanel } from '../components/PlaceholderPanel';
 import { ScrollSignal } from '../common/ScrollSignal';
-import { uiMaterial } from '@kit.ArkUI';
+import { componentUtils, uiMaterial } from '@kit.ArkUI';
+import { systemShare } from '@kit.ShareKit';
+import { uniformTypeDescriptor } from '@kit.ArkData';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { common } from '@kit.AbilityKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
+import { http } from '@kit.NetworkKit';
 
 /** 通道 key：只有推荐通道接入了接口，其余仍为占位 */
 const CHANNEL_RECOMMEND: string = 'recommend';
@@ -15,6 +29,18 @@ const CHANNEL_RECOMMEND: string = 'recommend';
 const CARD_GAP: number = 10;
 /** 竖屏混排密度：每 N 条推荐插 1 条竖屏视频 */
 const VERTICAL_MIX_STEP: number = 4;
+/** 长按菜单的入场 / 出场时长（规格 §四：140ms FastOutSlowIn） */
+const MENU_ANIM_MS: number = 140;
+/** 长按弹出菜单后，抬手补发的 click 在该窗口内一律丢弃（规格 §5.5：900ms） */
+const MENU_GUARD_MS: number = 900;
+/** 浮层内浮起卡顶端距内容顶的兜底值（规格 §四：130），测量失败时用 */
+const MENU_FALLBACK_TOP: number = 130;
+/** 菜单总高估算：浮起卡 ~68 + 间距 16 + 菜单栏（图标行 74 + 6 行 ×48 + 上下内边距），用于夹屏幕 */
+const MENU_EST_HEIGHT: number = 620;
+/** 减推记录（bvid/aid 串，逗号分隔）：AppStorage 里存一份，本页据此过滤 */
+const KEY_REDUCED: string = 'muli_reducedVideos';
+/** 预加载提前量（单位：行）：可视区滚到「末尾还有这么多行」时就开始取下一页（V2.1.5） */
+const PRELOAD_ROWS: number = 6;
 
 /**
  * 首页（推荐页）＝启动默认页。
@@ -43,6 +69,8 @@ export struct HomePage {
   @StorageLink('muli_recRefreshCount') @Watch('onFeedPrefChanged') recCountIndex: number = 0;
   /** 竖屏化视频是否混排展示（默认关） */
   @StorageLink('muli_showVertical') @Watch('onFeedPrefChanged') showVertical: boolean = false;
+  /** 推荐流是否过滤直播卡（默认关，V2.1.4） */
+  @StorageLink(AppPrefs.KEY_REC_HIDE_LIVE) @Watch('onFeedPrefChanged') hideLiveCard: boolean = false;
   /** 点击顶部分区 List 是否全量刷新（默认关，实验性） */
   @StorageLink('muli_listTapRefresh') listTapRefresh: boolean = false;
   @State channels: Array<Channel> = ChannelRegistry.selected(ChannelRegistry.defaultKeys());
@@ -56,8 +84,24 @@ export struct HomePage {
   @State loadingMore: boolean = false;
   @State errorText: string = '';
   @State hasMore: boolean = true;
+  // ---------- 卡片长按 / 更多 操作菜单（V2.1.3；V2.1.6 起改由 Index 根层渲染） ----------
+  /** 被操作的那条视频（只在菜单展示期间有效，收场动画结束后置 null） */
+  @State menuCard: VideoCard | null = null;
+  /**
+   * 浮起卡顶端的纵向位置（vp）。
+   * 浮层现在挂在 Index 的根 Stack（与窗口同源），所以这里必须是**窗口坐标**，不再是页面内坐标。
+   */
+  @State menuTop: number = MENU_FALLBACK_TOP;
+  /** 菜单打开时刻：拦截长按抬手后补发的 click，避免误进播放页 */
+  private menuGuardAt: number = 0;
+  /** 页面可视高度（vp），根 Stack 的 onAreaChange 写入，用于把菜单夹在屏幕内 */
+  private pageH: number = 0;
   /** 下一次请求使用的 fresh_idx */
   private freshIdx: number = 0;
+  /** 续页连续失败次数：偶尔一次网络抖动不该把整条信息流判死（V2.1.5） */
+  private moreFailures: number = 0;
+  /** 预加载去抖：同一次滑动只触发一次 loadMore */
+  private preloadArmed: boolean = true;
   private lastOffset: number = 0;
   private stripMaterial: uiMaterial.ImmersiveMaterial | undefined = undefined;
   /** 竖屏混排池（来自热门接口，只放真正的竖屏视频）与它的取用游标 */
@@ -75,6 +119,11 @@ export struct HomePage {
     }
     this.refreshChannels();
     this.loadFirstPage();
+  }
+
+  aboutToDisappear(): void {
+    // 页面要销毁了：把收场定时器清掉，否则回调会打到已经卸载的组件上
+    this.closeMenuSilently();
   }
 
   /** 分区选择变化：重建通道列表，并把当前通道收敛到仍然存在的项 */
@@ -155,6 +204,8 @@ export struct HomePage {
       }
       this.freshIdx = 1;
       this.hasMore = cards.length > 0;
+      this.moreFailures = 0;
+      this.preloadArmed = true;
     } catch (err) {
       this.errorText = err instanceof Error ? err.message : '加载失败，请稍后重试';
       if (this.items.length === 0) {
@@ -166,16 +217,21 @@ export struct HomePage {
     }
   }
 
-  /** 竖屏化视频展示开关：关闭时把竖屏视频从推荐流里滤掉 */
+  /** 竖屏化视频展示开关：关闭时把竖屏视频从推荐流里滤掉；「减推」过的视频一律滤掉 */
   private visible(cards: Array<VideoCard>): Array<VideoCard> {
-    if (this.showVertical) {
-      return cards;
-    }
+    const reduced: Array<string> = this.reducedKeys();
     const result: Array<VideoCard> = [];
     for (let i = 0; i < cards.length; i++) {
-      if (!cards[i].vertical) {
-        result.push(cards[i]);
+      if (!this.showVertical && cards[i].vertical) {
+        continue;
       }
+      if (reduced.length > 0) {
+        const key: string = cards[i].bvid.length > 0 ? cards[i].bvid : `${cards[i].aid}`;
+        if (reduced.indexOf(key) >= 0) {
+          continue;
+        }
+      }
+      result.push(cards[i]);
     }
     return result;
   }
@@ -241,42 +297,93 @@ export struct HomePage {
     return result;
   }
 
-  /** 上拉加载下一批：fresh_idx 递增，按 bvid 去重后追加 */
+  /** 取某一页（含竖屏混排与过滤），供首屏与续页共用 */
+  private async fetchPage(index: number): Promise<Array<VideoCard>> {
+    await this.ensureVerticalPool();
+    return this.mixVertical(this.visible(await RecommendService.load(index,
+      AppPrefs.recCount(this.recCountIndex))));
+  }
+
+  /** 把一页卡片按 bvid 去重后追加到列表尾部，返回真正新增的条数 */
+  private appendCards(cards: Array<VideoCard>): number {
+    const appended: Array<VideoCard> = this.items.slice();
+    const known: Map<string, boolean> = new Map<string, boolean>();
+    for (let i = 0; i < appended.length; i++) {
+      known.set(appended[i].bvid.length > 0 ? appended[i].bvid : `${appended[i].aid}`, true);
+    }
+    let fresh: number = 0;
+    for (let i = 0; i < cards.length; i++) {
+      const key: string = cards[i].bvid.length > 0 ? cards[i].bvid : `${cards[i].aid}`;
+      if (known.has(key)) {
+        continue;
+      }
+      known.set(key, true);
+      appended.push(cards[i]);
+      fresh++;
+    }
+    if (fresh > 0) {
+      this.items = appended;
+    }
+    return fresh;
+  }
+
+  /**
+   * 续页（V2.1.5）。
+   *
+   * 两个变化：
+   * 1) 由「滑到底才加载」改成「提前预加载」：见 maybePreload，可视区还剩几行时就开始取；
+   * 2) 推荐流翻到底不再停住：整页都被去重（说明 fresh_idx 走完了一轮）就回到第 1 页继续循环，
+   *    首页因此可以一直往下滑；只有真的连续拿不到内容才显示「没有更多了」。
+   */
   private async loadMore(): Promise<void> {
     if (this.loadingMore || this.loading || !this.hasMore) {
       return;
     }
     this.loadingMore = true;
     try {
-      const next: number = this.freshIdx + 1;
-      await this.ensureVerticalPool();
-      const cards: Array<VideoCard> = this.mixVertical(this.visible(await RecommendService.load(next,
-        AppPrefs.recCount(this.recCountIndex))));
-      if (cards.length === 0) {
-        this.hasMore = false;
-      } else {
-        const appended: Array<VideoCard> = this.items.slice();
-        for (let i = 0; i < cards.length; i++) {
-          const key: string = cards[i].bvid.length > 0 ? cards[i].bvid : `${cards[i].aid}`;
-          let duplicated: boolean = false;
-          for (let j = 0; j < appended.length; j++) {
-            const exist: string = appended[j].bvid.length > 0 ? appended[j].bvid : `${appended[j].aid}`;
-            if (exist === key) {
-              duplicated = true;
-              break;
-            }
-          }
-          if (!duplicated) {
-            appended.push(cards[i]);
-          }
-        }
-        this.items = appended;
-        this.freshIdx = next;
+      let next: number = this.freshIdx + 1;
+      let fresh: number = this.appendCards(await this.fetchPage(next));
+      if (fresh === 0 && this.freshIdx > 1) {
+        // 这一轮已经翻到底：从头再来一轮，内容按去重逻辑继续往后接
+        next = 1;
+        fresh = this.appendCards(await this.fetchPage(next));
       }
+      if (fresh === 0) {
+        this.hasMore = false;
+      }
+      this.freshIdx = next;
+      this.moreFailures = 0;
+      console.info(`MuLiHome preload page=${next} total=${this.items.length}`);
     } catch (err) {
-      this.hasMore = false;
+      // 单页失败不再直接判死：记一次失败，下次滑到底还能再试
+      this.moreFailures++;
+      if (this.moreFailures >= 3) {
+        this.hasMore = false;
+      }
     } finally {
       this.loadingMore = false;
+      this.preloadArmed = true;
+    }
+  }
+
+  /**
+   * 预加载触发点。
+   *
+   * List 的第 0 项是顶部留白，所以可视末行的数据下标是 index - 1。
+   * 滚到「末尾还剩 PRELOAD_ROWS 行」时就开始取下一页 —— 用户滑到最后一组时，
+   * 下一组已经在路上了，不会再出现「停在那里等手动加载」。
+   */
+  private maybePreload(lastIndex: number): void {
+    if (!this.preloadArmed || this.items.length === 0) {
+      return;
+    }
+    if (this.loadingMore || this.loading || !this.hasMore) {
+      return;
+    }
+    const rows: number = Math.ceil(this.items.length / this.columns());
+    if (lastIndex >= rows - PRELOAD_ROWS) {
+      this.preloadArmed = false;
+      this.loadMore();
     }
   }
 
@@ -293,6 +400,8 @@ export struct HomePage {
       return;
     }
     this.channelKey = key;
+    // 切通道视为换列表：菜单里那条视频马上就不在当前列表里了，浮层必须收掉
+    this.closeMenuSilently();
     // 切通道视为换列表，滚动位置一并复位
     this.scroller.scrollTo({ xOffset: 0, yOffset: 0 });
     this.lastOffset = 0;
@@ -356,7 +465,390 @@ export struct HomePage {
       this.toast('播放页暂不可用');
       return;
     }
-    this.pathStack.pushPathByName('video', new VideoOpenParam(item.bvid, item.aid, item.cid));
+    pushParamPage(this.pathStack, 'video', new VideoOpenParam(item.bvid, item.aid, item.cid));
+  }
+
+  // ---------- 卡片长按 / 更多 操作菜单（V2.1.3） ----------
+
+  /** 长按防护：菜单刚弹出后的 900ms 内，抬手补发的 click 一律丢弃（否则会直接进播放页） */
+  private isMenuGuardActive(): boolean {
+    return this.menuGuardAt > 0 && Date.now() - this.menuGuardAt < MENU_GUARD_MS;
+  }
+
+  /** 频道切换 / 页面销毁时把浮层收干净，避免残留一个挂在旧数据上的菜单 */
+  private closeMenuSilently(): void {
+    if (this.menuCard === null) {
+      return;
+    }
+    this.menuCard = null;
+    CardMenuBus.hide();
+  }
+
+  /**
+   * 打开操作菜单。
+   *
+   * V2.1.6 起浮层由 `Index` 的根 Stack 渲染（只有那一层才盖得住标题栏与底部页签条），
+   * 这里只负责：算好锚点（**窗口坐标**）→ 组装动作与文字行 → 交给 CardMenuBus。
+   * 入场动画、收场时序、按实测高度收边都在 Index 侧完成。
+   */
+  private openMenu(card: VideoCard): void {
+    this.menuCard = card;
+    this.menuTop = this.clampMenuTop(this.measureCardTop(card));
+    this.menuGuardAt = Date.now();
+    CardMenuBus.show(new CardMenuSpec(card.title, this.menuSubtitle(), card.cover, this.menuTop,
+      this.menuActions(card), this.menuRows(card)), () => {
+      // 收场动画走完才清数据：动画期间浮层还要靠它渲染
+      this.menuCard = null;
+    });
+  }
+
+  /** 卡片节点的稳定 id（测量用；bvid 为空时退回 aid） */
+  private cardNodeId(card: VideoCard): string {
+    return `muli_card_${card.bvid.length > 0 ? card.bvid : card.aid}`;
+  }
+
+  /**
+   * 卡片顶端在**窗口坐标系**里的 y（vp）；测不到返回 -1，由 clampMenuTop 走兜底。
+   *
+   * V2.1.6 起浮层挂在 Index 的根 Stack 上，那一层与窗口同源，
+   * 所以这里直接用 windowOffset.y，不再减根 Stack 的偏移（之前减一次是给页内浮层用的）。
+   */
+  private measureCardTop(card: VideoCard): number {
+    try {
+      const cardRect = componentUtils.getRectangleById(this.cardNodeId(card));
+      const cardY: number = this.getUIContext().px2vp(cardRect.windowOffset.y);
+      if (cardY >= 0) {
+        return cardY;
+      }
+    } catch (err) {
+      console.warn(`MuLiHome measure card failed: ${String(err)}`);
+    }
+    return -1;
+  }
+
+  /** 浮起卡顶端的纵向位置：贴着卡片，但保证整块（估算总高）不越出屏幕上下边 */
+  private clampMenuTop(anchorY: number): number {
+    const cardTop: number = anchorY > 0 ? anchorY - 8 : MENU_FALLBACK_TOP;
+    const bottomLimit: number = this.windowHeight() - MENU_EST_HEIGHT - 12;
+    // 上边界让出标题栏 + 分区条（浮起卡不钻到标题栏底下，遮罩已经把它盖住了）
+    const headroom: number = this.topInset + (this.listVisible ? CHANNEL_STRIP_HEIGHT : 0);
+    const minTop: number = headroom > 0 ? headroom + 8 : 12;
+    if (bottomLimit <= minTop) {
+      return minTop;
+    }
+    return Math.max(minTop, Math.min(cardTop, bottomLimit));
+  }
+
+  /** 页面可视高度（vp）：由根 Stack 的 onAreaChange 记下来，没测到就用默认值兜底 */
+  private pageHeight(): number {
+    return this.pageH > 0 ? this.pageH : 800;
+  }
+
+  /** 窗口高度（vp）：根 Stack 从标题栏下沿开始，加上 topInset 才是整屏 */
+  private windowHeight(): number {
+    return this.pageHeight() + Math.max(0, this.topInset);
+  }
+
+  /** 关闭菜单：交给 Index 播收场动画，动画结束后它会回调 openMenu 里登记的清理 */
+  private closeMenu(): void {
+    if (this.menuCard === null) {
+      return;
+    }
+    CardMenuBus.dismiss();
+  }
+
+  private menuTarget(): VideoCard {
+    return this.menuCard === null ? emptyVideoCard() : this.menuCard;
+  }
+
+  /** 浮起卡副标题：「播放量 · UP 主」，两部分都空时返回空串（整行不渲染） */
+  private menuSubtitle(): string {
+    const card: VideoCard = this.menuTarget();
+    if (card.viewText.length > 0 && card.author.length > 0) {
+      return `${card.viewText} · ${card.author}`;
+    }
+    if (card.viewText.length > 0) {
+      return card.viewText;
+    }
+    return card.author;
+  }
+
+  private videoUrl(card: VideoCard): string {
+    return card.bvid.length > 0 ? `https://www.bilibili.com/video/${card.bvid}` : '';
+  }
+
+  /** 上排三个等宽图标项 */
+  private menuActions(card: VideoCard): Array<MenuActionItem> {
+    const actions: Array<MenuActionItem> = [];
+    actions.push(new MenuActionItem('分享', $r('sys.symbol.share'), () => {
+      this.shareVideo(card);
+    }));
+    actions.push(new MenuActionItem('稍后再看', $r('sys.symbol.clock'), () => {
+      this.addToView(card);
+    }));
+    actions.push(new MenuActionItem('缓存', $r('sys.symbol.inbox'), () => {
+      // 缓存需要下载器 + 分片合并，本期明确占位
+      this.toast('缓存功能待接入');
+    }));
+    return actions;
+  }
+
+  /** 下排文字行：分组靠 MenuTextRow 的 divider 在下一组第一行上方画线 */
+  private menuRows(card: VideoCard): Array<MenuTextRow> {
+    const rows: Array<MenuTextRow> = [];
+    rows.push(new MenuTextRow('下载封面', $r('sys.symbol.picture'), () => {
+      this.saveCover(card);
+    }));
+    rows.push(new MenuTextRow('复制BV号', $r('sys.symbol.link'), () => {
+      this.copyText(card.bvid, 'BV 号已复制');
+    }));
+    rows.push(new MenuTextRow('访问UP主', $r('sys.symbol.person_crop_circle_fill_1'), () => {
+      this.openAuthor(card);
+    }));
+    rows.push(new MenuTextRow('减推此视频', $r('sys.symbol.hand_thumbsdown'), () => {
+      this.reduceVideo(card);
+    }, false, true));
+    rows.push(new MenuTextRow('举报此视频', $r('sys.symbol.exclamationmark_circle'), () => {
+      this.reportVideo(card);
+    }));
+    rows.push(new MenuTextRow('拉黑此UP主', $r('sys.symbol.lock'), () => {
+      this.confirmBlock(card);
+    }, true, true));
+    return rows;
+  }
+
+  /** 分享：系统分享面板；调不起来就退化为复制链接 */
+  private async shareVideo(card: VideoCard): Promise<void> {
+    const title: string = card.title.length > 0 ? card.title : 'bilibili 视频';
+    const url: string = this.videoUrl(card);
+    const content: string = url.length > 0 ? `${title} ${url}` : title;
+    try {
+      const record: systemShare.SharedRecord = {
+        utd: uniformTypeDescriptor.UniformDataType.PLAIN_TEXT,
+        title: title,
+        content: content
+      };
+      const data: systemShare.SharedData = new systemShare.SharedData(record);
+      const controller: systemShare.ShareController = new systemShare.ShareController(data);
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await controller.show(context, {
+        previewMode: systemShare.SharePreviewMode.DEFAULT,
+        selectionMode: systemShare.SelectionMode.SINGLE
+      });
+    } catch (err) {
+      console.warn(`MuLiHome share failed: ${String(err)}`);
+      this.copyText(url.length > 0 ? url : title, '链接已复制，可粘贴分享');
+    }
+  }
+
+  /** 稍后再看 */
+  private async addToView(card: VideoCard): Promise<void> {
+    try {
+      await LibraryService.addToView(card.aid);
+      this.toast('已加入稍后再看');
+    } catch (err) {
+      this.toast(err instanceof Error ? err.message : '加入稍后再看失败');
+    }
+  }
+
+  /** 复制文本（BV 号 / 分享兜底共用） */
+  private copyText(text: string, okTip: string): void {
+    if (text.length === 0) {
+      this.toast('没有可复制的内容');
+      return;
+    }
+    try {
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+      pasteboard.getSystemPasteboard().setData(data).then(() => {
+        this.toast(okTip);
+      }).catch(() => {
+        this.toast('复制失败');
+      });
+    } catch (err) {
+      this.toast('复制失败');
+    }
+  }
+
+  /** 访问 UP 主主页 */
+  private openAuthor(card: VideoCard): void {
+    if (card.authorMid <= 0) {
+      this.toast('UP 主信息缺失');
+      return;
+    }
+    if (this.pathStack === undefined) {
+      this.toast('用户主页暂不可用');
+      return;
+    }
+    pushParamPage(this.pathStack, 'user', new UserOpenParam(card.authorMid));
+  }
+
+  /**
+   * 下载封面：http 取字节 → cacheDir 临时文件 → 系统保存面板（免权限）→ 拷到用户选的位置。
+   *
+   * 任一步失败都只 toast，不抛到界面层；用户取消保存面板视为正常结束（不提示失败）。
+   */
+  private async saveCover(card: VideoCard): Promise<void> {
+    if (card.cover.length === 0) {
+      this.toast('没有可下载的封面');
+      return;
+    }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const tempPath: string = `${context.cacheDir}/muli_cover_${Date.now()}.jpg`;
+    try {
+      // 1) 取封面字节（b 站图床会校验 Referer，缺了返回 403）
+      const request: http.HttpRequest = http.createHttp();
+      try {
+        const response: http.HttpResponse = await request.request(card.cover, {
+          method: http.RequestMethod.GET,
+          header: {
+            'User-Agent': BiliHttp.UA,
+            'Referer': 'https://www.bilibili.com/'
+          },
+          connectTimeout: 10000,
+          readTimeout: 20000,
+          expectDataType: http.HttpDataType.ARRAY_BUFFER
+        });
+        if (response.responseCode !== 200) {
+          throw new Error(`封面下载失败（HTTP ${response.responseCode}）`);
+        }
+        const bytes: ArrayBuffer = response.result as ArrayBuffer;
+        if (bytes === undefined || bytes.byteLength === 0) {
+          throw new Error('封面内容为空');
+        }
+        // 2) 落到 cacheDir 临时文件
+        const temp: fileIo.File = fileIo.openSync(tempPath,
+          fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC);
+        try {
+          fileIo.writeSync(temp.fd, bytes);
+        } finally {
+          fileIo.closeSync(temp);
+        }
+      } finally {
+        request.destroy();
+      }
+
+      // 3) 系统保存面板：用户选目录 + 文件名，免存储权限
+      const viewPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(context);
+      const options: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
+      options.newFileNames = [`muli_cover_${card.aid > 0 ? card.aid : Date.now()}.jpg`];
+      const uris: Array<string> = await viewPicker.save(options);
+      if (uris.length === 0) {
+        return;
+      }
+      // 4) 临时文件 → 目标 uri
+      const source: fileIo.File = fileIo.openSync(tempPath, fileIo.OpenMode.READ_ONLY);
+      const target: fileIo.File = fileIo.openSync(uris[0],
+        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.TRUNC);
+      try {
+        fileIo.copyFileSync(source.fd, target.fd);
+      } finally {
+        fileIo.closeSync(source);
+        fileIo.closeSync(target);
+      }
+      this.toast('封面已保存');
+    } catch (err) {
+      console.warn(`MuLiHome saveCover failed: ${String(err)}`);
+      this.toast(err instanceof Error ? err.message : '封面保存失败');
+    } finally {
+      // 5) 无论成败（含用户取消后提前 return）都清临时文件，避免 cacheDir 越攒越大。
+      //    取消时 catch 不会走，所以清理必须放 finally 而不是 catch 里。
+      try {
+        if (fileIo.accessSync(tempPath)) {
+          fileIo.unlinkSync(tempPath);
+        }
+      } catch (err) {
+        console.warn(`MuLiHome saveCover cleanup skipped: ${String(err)}`);
+      }
+    }
+  }
+
+  /** 减推此视频：从当前列表移除，并在 AppStorage 里记下，刷新后也不再出现 */
+  private reduceVideo(card: VideoCard): void {
+    const key: string = card.bvid.length > 0 ? card.bvid : `${card.aid}`;
+    if (key.length > 0) {
+      const all: Array<string> = this.reducedKeys();
+      if (all.indexOf(key) < 0) {
+        all.push(key);
+        AppStorage.setOrCreate(KEY_REDUCED, all.join(','));
+      }
+    }
+    const rest: Array<VideoCard> = [];
+    for (let i = 0; i < this.items.length; i++) {
+      if (!this.sameCard(this.items[i], card)) {
+        rest.push(this.items[i]);
+      }
+    }
+    this.items = rest;
+    this.toast('已减少这类推荐');
+  }
+
+  private reducedKeys(): Array<string> {
+    const raw: string = AppStorage.get<string>(KEY_REDUCED) ?? '';
+    if (raw.length === 0) {
+      return [];
+    }
+    return raw.split(',');
+  }
+
+  /** 举报：拉起系统浏览器打开 b 站举报页 */
+  private reportVideo(card: VideoCard): void {
+    if (card.aid <= 0) {
+      this.toast('视频信息还没就绪');
+      return;
+    }
+    const url: string = `https://www.bilibili.com/blackboard/report.html?aid=${card.aid}`;
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      context.openLink(url, { appLinkingOnly: false }).catch((err: Object) => {
+        console.warn(`MuLiHome report failed: ${String(err)}`);
+        this.toast('打开举报页失败');
+      });
+    } catch (err) {
+      this.toast('打开举报页失败');
+    }
+  }
+
+  /** 拉黑 UP 主：二次确认 → 调接口 → 成功后把该 UP 的卡片全部移除 */
+  private confirmBlock(card: VideoCard): void {
+    if (card.authorMid <= 0) {
+      this.toast('UP 主信息缺失');
+      return;
+    }
+    const author: string = card.author.length > 0 ? card.author : `UID ${card.authorMid}`;
+    this.getUIContext().showAlertDialog({
+      title: '拉黑此 UP 主',
+      message: `拉黑后，${author} 的视频将不再出现在推荐里。`,
+      autoCancel: true,
+      primaryButton: {
+        value: '取消',
+        action: () => {
+        }
+      },
+      secondaryButton: {
+        value: '拉黑',
+        fontColor: $r('app.color.danger'),
+        action: () => {
+          this.doBlockUser(card);
+        }
+      }
+    });
+  }
+
+  private async doBlockUser(card: VideoCard): Promise<void> {
+    try {
+      await InteractiveService.blockUser(card.authorMid);
+    } catch (err) {
+      this.toast(err instanceof Error ? err.message : '拉黑失败');
+      return;
+    }
+    const rest: Array<VideoCard> = [];
+    for (let i = 0; i < this.items.length; i++) {
+      if (this.items[i].authorMid !== card.authorMid) {
+        rest.push(this.items[i]);
+      }
+    }
+    this.items = rest;
+    this.toast('已拉黑');
   }
 
   // ---------- 卡片布局 ----------
@@ -443,13 +935,22 @@ export struct HomePage {
         card: card,
         compact: this.columns() > 1,
         onCardTap: (item: VideoCard) => {
+          // 长按抬起会补发一次 click：菜单刚弹出的 900ms 内一律丢弃，避免误进播放页
+          if (this.isMenuGuardActive()) {
+            return;
+          }
           this.openVideo(item);
         },
         onMoreTap: (item: VideoCard) => {
-          this.toast(`《${item.title}》更多操作待建设`);
+          this.openMenu(item);
+        },
+        onCardLongPress: (item: VideoCard) => {
+          this.openMenu(item);
         }
       })
     }
+    // 测量锚点：菜单根据它把浮起卡贴到这张卡片旁边
+    .id(this.cardNodeId(card))
     .layoutWeight(1)
   }
 
@@ -531,6 +1032,12 @@ export struct HomePage {
     .onScroll(() => {
       this.onListScroll();
     })
+    // 预加载：可视末行进入「末尾倒数 PRELOAD_ROWS 行」就开始取下一页（V2.1.5）
+    .onScrollIndex((_start: number, end: number, _center: number) => {
+      this.maybePreload(end);
+    })
+    // 多缓存几屏：预加载回来的内容直接就在渲染池里，滑下去不会先白一下
+    .cachedCount(4)
     .onReachEnd(() => {
       this.loadMore();
     })
@@ -594,8 +1101,18 @@ export struct HomePage {
         .backgroundBlurStyle(this.stripMaterialOn ? BlurStyle.NONE : BlurStyle.COMPONENT_ULTRA_THIN)
         .systemMaterial(this.stripMaterial)
       }
+
+      // 长按 / 更多 浮起菜单已上移到 Index 的根 Stack 渲染（V2.1.6）：
+      // 只有那一层能盖住标题栏与底部页签条，页签内容里的浮层做不到。
     }
     .width('100%')
     .height('100%')
+    .onAreaChange((_old: Area, area: Area) => {
+      // 记下页面可视高度，菜单据此夹在屏幕内
+      const height: number = Number(area.height);
+      if (height > 0) {
+        this.pageH = height;
+      }
+    })
   }
 }

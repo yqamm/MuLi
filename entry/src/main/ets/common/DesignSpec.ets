@@ -17,6 +17,8 @@ export const TITLE_BAR_HEIGHT: number = 56;
 /** 首页横向通道条高度 */
 export const CHANNEL_STRIP_HEIGHT: number = 44;
 
+/** 底部悬浮页签条展开高度（收起时置 0） */
+export const TAB_BAR_HEIGHT: number = 56;
 /** 底部悬浮页签条下外边距 */
 export const TAB_BAR_BOTTOM_MARGIN: number = 28;
 /** 手机页签内容底部留白（让出悬浮页签条） */

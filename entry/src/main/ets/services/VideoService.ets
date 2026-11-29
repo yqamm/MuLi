@@ -12,6 +12,43 @@ const TAG = 'MuLiVideo';
  *   可以直接交给 AVPlayer；若用默认 web 分支则返回分离的 video/audio 两条 DASH 流，需要做混流，不适合首版。
  * - 编码实际为 H.264，qn 请求 80 时服务端通常回落 64（720P），以返回的 data.quality 为准。
  */
+/** 一档可播放的源（V2.1.5） */
+export class PlaySource {
+  /** 视频流地址：DASH 视频轨（无音轨）或单文件 mp4（含音轨） */
+  url: string = '';
+  /** 音轨地址：只有走 DASH 时才有值，此时播放器要同时挂两路 */
+  audioUrl: string = '';
+  /** 服务端真正给出的清晰度 id（16=360P / 32=480P / 64=720P / 80=1080P） */
+  quality: number = 0;
+  /** 选中的视频轨编码（7=AVC / 12=HEVC / 13=AV1），单文件 mp4 时为 0 */
+  codecId: number = 0;
+
+  qualityText(): string {
+    if (this.quality >= 120) {
+      return '4K';
+    }
+    if (this.quality >= 116) {
+      return '1080P60';
+    }
+    if (this.quality >= 112) {
+      return '1080P+';
+    }
+    if (this.quality >= 80) {
+      return '1080P';
+    }
+    if (this.quality >= 74) {
+      return '720P60';
+    }
+    if (this.quality >= 64) {
+      return '720P';
+    }
+    if (this.quality >= 32) {
+      return '480P';
+    }
+    return '360P';
+  }
+}
+
 export class VideoService {
   /** 视频详情（标题 / 播放量 / 简介 / UP 主） */
   static async detail(bvid: string, aid: number): Promise<VideoDetail> {
@@ -57,6 +94,146 @@ export class VideoService {
       item.cid = J.num(pages[0] as Record<string, Object>, 'cid');
     }
     return item;
+  }
+
+  /**
+   * 取一档播放源（V2.1.5：画质修复）。
+   *
+   * 「设置了 1080P 还是像 480P」的根因不在设置，而在取流方式：
+   * 旧实现只要 durl（单文件 mp4），走的是 html5 分支，服务端对未开大会员的账号
+   * 基本只回 360P / 480P 的单文件，qn 传 80 也会被压回去。真正的高清在 **DASH** 里
+   * （视频轨 + 音轨分开给），所以要：
+   * 1) 先按 fnval=4048 要 DASH，按用户选的档位挑视频轨（AVC 优先，避开 AV1）与最高码率音轨；
+   * 2) DASH 拿不到（老稿件 / 该稿件只有 mp4）再回落到原来的单文件三档，至少能播。
+   */
+  static async playSource(bvid: string, cid: number, aid: number, qn: number = 0): Promise<PlaySource> {
+    if (cid <= 0) {
+      throw new Error('缺少分 P 信息，无法获取播放地址');
+    }
+    const dash: PlaySource | null = await VideoService.dashSource(bvid, cid, aid, qn);
+    if (dash !== null) {
+      return dash;
+    }
+    const source: PlaySource = new PlaySource();
+    source.url = await VideoService.playUrl(bvid, cid, aid, qn);
+    return source;
+  }
+
+  /** DASH 取流：拿不到（无 dash / 接口拒绝）返回 null，交给单文件分支兜底 */
+  private static async dashSource(bvid: string, cid: number, aid: number,
+    qn: number): Promise<PlaySource | null> {
+    const query: Record<string, string> = {};
+    if (bvid.length > 0) {
+      query['bvid'] = bvid;
+    } else {
+      query['avid'] = `${aid}`;
+    }
+    query['cid'] = `${cid}`;
+    query['qn'] = `${qn > 0 ? qn : 80}`;
+    // 4048 = DASH + 4K + HDR + 杜比音频等全量能力位；fourk=1 才允许 4K / 1080P+
+    query['fnval'] = '4048';
+    query['fnver'] = '0';
+    query['fourk'] = '1';
+    query['platform'] = 'pc';
+    query['otype'] = 'json';
+    let body: Record<string, Object>;
+    try {
+      body = await BiliHttp.getJson(BiliHttp.API_HOST, '/x/player/playurl', query, 'https://www.bilibili.com/');
+    } catch (err) {
+      console.warn(`${TAG} dash request failed: ${String(err)}`);
+      return null;
+    }
+    if (J.num(body, 'code') !== 0) {
+      console.warn(`${TAG} dash rejected: ${J.num(body, 'code')} ${J.str(body, 'message')}`);
+      return null;
+    }
+    const data: Record<string, Object> = J.obj(body, 'data');
+    const dash: Record<string, Object> = J.obj(data, 'dash');
+    if (Object.keys(dash).length === 0) {
+      return null;
+    }
+    const video: Record<string, Object> | null = VideoService.pickVideoTrack(J.arr(dash, 'video'), qn);
+    if (video === null) {
+      return null;
+    }
+    const videoUrl: string = VideoService.trackUrl(video);
+    if (videoUrl.length === 0) {
+      return null;
+    }
+    const audio: Record<string, Object> | null = VideoService.pickAudioTrack(J.arr(dash, 'audio'));
+    const source: PlaySource = new PlaySource();
+    source.url = videoUrl;
+    source.audioUrl = audio === null ? '' : VideoService.trackUrl(audio);
+    source.quality = J.num(video, 'id');
+    source.codecId = J.num(video, 'codecid');
+    console.info(`${TAG} dash ok q=${source.quality} codec=${source.codecId} audio=${source.audioUrl.length > 0}`);
+    return source;
+  }
+
+  /**
+   * 从 dash.video 里挑一轨。
+   *
+   * 规则：先按用户选的档位卡上限（选 1080P 就不给 4K，省带宽也省解码），
+   * 同档内 AVC(7) > HEVC(12) > 其它，AV1(13) 直接跳过 ——
+   * 很多机型对 AV1 只有软解，1080P 会直接卡成幻灯片，比清晰度更影响观感。
+   */
+  private static pickVideoTrack(tracks: Array<Object>, qn: number): Record<string, Object> | null {
+    const ceiling: number = qn > 0 ? qn : 80;
+    let best: Record<string, Object> | null = null;
+    let bestScore: number = -1;
+    for (let i = 0; i < tracks.length; i++) {
+      const track: Record<string, Object> = tracks[i] as Record<string, Object>;
+      const id: number = J.num(track, 'id');
+      const codec: number = J.num(track, 'codecid');
+      if (id <= 0 || codec === 13 || id > ceiling) {
+        continue;
+      }
+      let bonus: number = 0;
+      if (codec === 7) {
+        bonus = 3;
+      } else if (codec === 12) {
+        bonus = 2;
+      } else {
+        bonus = 1;
+      }
+      const score: number = id * 10 + bonus;
+      if (score > bestScore) {
+        bestScore = score;
+        best = track;
+      }
+    }
+    return best;
+  }
+
+  /** 音轨挑码率最高的一条（30280 = 192k，30232 = 132k，30216 = 64k） */
+  private static pickAudioTrack(tracks: Array<Object>): Record<string, Object> | null {
+    let best: Record<string, Object> | null = null;
+    let bestBandwidth: number = -1;
+    for (let i = 0; i < tracks.length; i++) {
+      const track: Record<string, Object> = tracks[i] as Record<string, Object>;
+      const bandwidth: number = J.num(track, 'bandwidth');
+      if (bandwidth > bestBandwidth) {
+        bestBandwidth = bandwidth;
+        best = track;
+      }
+    }
+    return best;
+  }
+
+  /** dash 轨道地址：新接口是 baseUrl，老接口是 base_url；都空时退到 backupUrl 第一条 */
+  private static trackUrl(track: Record<string, Object>): string {
+    let url: string = J.str(track, 'baseUrl');
+    if (url.length === 0) {
+      url = J.str(track, 'base_url');
+    }
+    if (url.length === 0) {
+      const backups: Array<Object> = J.arr(track, 'backupUrl');
+      if (backups.length === 0) {
+        return '';
+      }
+      url = `${backups[0]}`;
+    }
+    return url.replace(/^http:/, 'https:');
   }
 
   /**

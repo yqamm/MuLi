@@ -28,8 +28,14 @@ export struct VideoCardView {
   /** 点击卡片：进入播放页 */
   onCardTap: (card: VideoCard) => void = () => {
   };
-  /** 点击「更多」：多操作菜单占位 */
+  /** 点击「更多」三点：弹出操作菜单 */
   onMoreTap: (card: VideoCard) => void = () => {
+  };
+  /**
+   * 长按卡片：弹出操作菜单（V2.1.3）。
+   * 默认空实现，搜索页 / 用户主页等调用点不传也不报错。
+   */
+  onCardLongPress: (card: VideoCard) => void = () => {
   };
 
   private titleSize(): number {
@@ -226,6 +232,12 @@ export struct VideoCardView {
       : { left: PAGE_PADDING, right: PAGE_PADDING })
     .margin({ bottom: this.compact ? 14 : 16 })
     .alignItems(HorizontalAlign.Start)
+    // 长按整卡弹操作菜单。手势挂在最外层 Column 上：封面 / 标题 / 信息行都在热区内，
+    // 抬起后子节点还会补发一次 click，父级用 menuGuardAt 拦掉（见 HomePage）。
+    .gesture(LongPressGesture({ repeat: false, duration: 420 })
+      .onAction(() => {
+        this.onCardLongPress(this.card);
+      }))
   }
 
   private isRankCorner(): boolean {

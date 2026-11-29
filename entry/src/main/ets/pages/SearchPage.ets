@@ -1,4 +1,5 @@
 import { HdsNavDestination, ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit';
+import { pushParamPage } from '../common/AppNav';
 import { LengthMetrics, uiMaterial } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { MaterialScope } from '../common/Materials';
@@ -374,7 +375,7 @@ export struct SearchPage {
     if (this.pathStack === undefined) {
       return;
     }
-    this.pathStack.pushPathByName('video', new VideoOpenParam(card.bvid, card.aid, 0));
+    pushParamPage(this.pathStack, 'video', new VideoOpenParam(card.bvid, card.aid, 0));
   }
 
   /** 视频结果按两列分组 */

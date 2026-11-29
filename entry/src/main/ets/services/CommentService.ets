@@ -162,6 +162,55 @@ export class CommentService {
   }
 
   /**
+   * 按 rpid 取这条评论所在的「顶楼」（V2.1.4：消息中心点进来要定位到具体评论）。
+   *
+   * 走 `/x/v2/reply/reply?root=<rpid>`：这是网页端「查看回复」用的同一接口。
+   * - rpid 是顶层评论 → data.root 就是它；
+   * - rpid 是楼中楼 → data.root 是它所属的顶层评论。
+   * 因此无论消息给的是根评论还是子回复，都能拿到可以在评论区定位的那一层。
+   * 评论已被删除 / 不可见时返回 null（页面照常进视频，只是不定位）。
+   */
+  static async focus(aid: number, rpid: string): Promise<VideoComment | null> {
+    if (aid <= 0 || rpid.length === 0) {
+      return null;
+    }
+    const query: Record<string, string> = {};
+    query['oid'] = `${aid}`;
+    query['type'] = '1';
+    query['root'] = rpid;
+    query['pn'] = '1';
+    query['ps'] = CommentService.SUB_PAGE_SIZE;
+    query['web_location'] = '333.1365';
+    try {
+      const body: Record<string, Object> = await BiliHttp.getJson(
+        BiliHttp.API_HOST, '/x/v2/reply/reply', query, 'https://www.bilibili.com/');
+      if (J.num(body, 'code') !== 0) {
+        return null;
+      }
+      const root: Record<string, Object> = J.obj(J.obj(body, 'data'), 'root');
+      if (J.str(root, 'rpid').length === 0) {
+        return null;
+      }
+      const item: VideoComment = CommentService.toComment(root);
+      /**
+       * 内容和作者都要有才算真的命中（V2.1.6）。
+       *
+       * 已删除 / 被折叠的评论，服务端仍会回 data.root，但 content.message 与 member 都是空的 ——
+       * 之前照样当成「找到了」插进列表头部，用户看到的就是一条空白评论，感觉「定位不准」。
+       * 这种直接判失败，让上层继续试备选 rpid，最后如实提示「可能已被删除」。
+       */
+      if (item.rpid.length === 0 || item.message.trim().length === 0 || item.name.length === 0) {
+        console.info(`MuLiComment focus empty rpid=${rpid} msg=${item.message.length} user=${item.name.length}`);
+        return null;
+      }
+      return item;
+    } catch (err) {
+      console.warn(`${TAG} focus rpid=${rpid} failed: ${String(err)}`);
+      return null;
+    }
+  }
+
+  /**
    * 输入面板的表情列表：`/x/emote/user/panel/web` 返回当前登录用户的表情包（未登录时为空）。
    * 接口空/失败就退回「评论里见过的表情」——未登录也能有图，不会只剩一屏 `[文字]`。
    */

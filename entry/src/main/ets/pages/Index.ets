@@ -2,7 +2,11 @@ import { BreakpointObserver } from '../common/BreakpointObserver';
 import { common } from '@kit.AbilityKit';
 import { MaterialScope } from '../common/Materials';
 import { NAV_ID } from '../common/AppNav';
-import { TAB_BAR_BOTTOM_MARGIN, TITLE_CTRL_TEXT_SIZE, TITLE_ICON_HIT, TITLE_ICON_SIZE, TITLE_TEXT_SIZE } from '../common/DesignSpec';
+import { CardMenuBus, CardMenuSpec } from '../common/CardMenuBus';
+import { VideoActionMenu, MENU_BOX_ID } from '../components/VideoActionMenu';
+import {
+  TAB_BAR_BOTTOM_MARGIN, TAB_BAR_HEIGHT, TITLE_CTRL_TEXT_SIZE, TITLE_ICON_HIT, TITLE_ICON_SIZE, TITLE_TEXT_SIZE
+} from '../common/DesignSpec';
 import { HomePage } from './HomePage';
 import { DynamicPage } from './DynamicPage';
 import { HotPage } from './HotPage';
@@ -10,6 +14,7 @@ import { LivePage } from './LivePage';
 import { PublishPage } from './PublishPage';
 import { SearchPage } from './SearchPage';
 import { MessagePage } from './MessagePage';
+import { MsgFeedPage } from './MsgFeedPage';
 import { MineRoutePage } from './MineRoutePage';
 import { LoginPage } from './LoginPage';
 import { WebLoginPage } from './WebLoginPage';
@@ -18,18 +23,20 @@ import { LibraryPage } from './LibraryPage';
 import { AboutPage } from './AboutPage';
 import { SettingsPage } from './SettingsPage';
 import {
-  SECTION_APPEARANCE, SECTION_DYNAMIC, SECTION_PLAYER, SECTION_PLAYPAGE, SettingsDetailPage
+  SECTION_APPEARANCE, SECTION_PLAYER, SECTION_PLAYPAGE, SettingsDetailPage
 } from './SettingsDetailPage';
 import { UserRoutePage } from './UserRoutePage';
 import { VideoPage } from './VideoPage';
 import { AuthService } from '../services/AuthService';
+import { KEY_MSG_UNREAD, MessageService } from '../services/MessageService';
+import { MSG_KIND_REPLY, MsgOpenParam } from '../model/MsgModels';
 import { AppPrefs } from '../services/AppPrefs';
 import { ScrollSignal } from '../common/ScrollSignal';
 import { UserOpenParam, UserProfile, VideoOpenParam } from '../model/BiliModels';
 import {
   HdsNavigation, HdsNavigationTitleMode, HdsTabs, HdsTabsController, ScrollEffectType, hdsMaterial
 } from '@kit.UIDesignKit';
-import { LengthMetrics, SymbolGlyphModifier, uiMaterial, window } from '@kit.ArkUI';
+import { LengthMetrics, SymbolGlyphModifier, uiMaterial, window, display, componentUtils } from '@kit.ArkUI';
 
 /**
  * 页签定义。
@@ -50,8 +57,8 @@ class MainTab {
 }
 
 const HOME_INDEX: number = 0;
-/** 悬浮页签条展开高度（收起时置 0） */
-const TAB_BAR_HEIGHT: number = 56;
+/** 浮起菜单入 / 出场时长（ms）：与卡片浮起手势同一节奏，收场不能拖沓 */
+const MENU_ANIM_MS: number = 140;
 
 const MAIN_TABS: Array<MainTab> = [
   new MainTab('首页', $r('sys.symbol.house'), $r('sys.symbol.house_fill'), ''),
@@ -79,6 +86,8 @@ struct Index {
   @State chipMaterialOn: boolean = false;
   @State avatarFace: string = '';
   @StorageLink('loginTick') @Watch('onLoginTick') loginTick: number = 0;
+  /** 四类消息未读总数：标题栏消息图标上的小红点读它（MessageService 拉取后写入） */
+  @StorageLink(KEY_MSG_UNREAD) msgUnreadTotal: number = 0;
   /** 滚动收起信号（由各页签 List 经 ScrollSignal 写入） */
   @StorageLink('muli_barHidden') @Watch('onBarSignal') barSignal: boolean = false;
   /** 设置里的「底部隐藏」开关 */
@@ -95,8 +104,20 @@ struct Index {
   private lastRealTab: number = HOME_INDEX;
   /** 入口型页签拦截期间的选中态回写保护 */
   private intercepting: boolean = false;
-
+  /**
+   * 卡片长按浮起菜单（V2.1.6）。
+   *
+   * 挂在**根 Stack**（整个窗口的最上层）：只有这样整页磨砂才能连标题栏、底部页签条一起盖住 ——
+   * 页签内容里的浮层永远盖不到 HdsNavigation 的标题栏和 HdsTabs 的页签条。
+   */
+  @State menuSpec: CardMenuSpec | null = null;
+  @State menuOn: boolean = false;
+  /** 入场 / 收场时序的定时器（-1 表示空闲） */
+  private menuTimer: number = -1;
   aboutToAppear(): void {
+    CardMenuBus.bind((spec: CardMenuSpec | null, on: boolean) => {
+      this.applyMenu(spec, on);
+    });
     this.materialLevel = MaterialScope.detectLevel();
     this.materialType = MaterialScope.detectType();
     this.lastRealTab = this.currentTab;
@@ -116,6 +137,7 @@ struct Index {
     this.bpObserver.register();
     this.syncAvoidArea();
     this.refreshAvatar();
+    this.refreshMsgUnread();
     // 应用设置（底部隐藏 / 默认启动页等）先灌进 AppStorage，再按默认启动页切页
     AppPrefs.load(this.getUIContext().getHostContext() as common.UIAbilityContext).then(() => {
       ScrollSignal.enabled = this.bottomHide;
@@ -157,6 +179,21 @@ struct Index {
 
   private onLoginTick(): void {
     this.refreshAvatar();
+    this.refreshMsgUnread();
+  }
+
+  /**
+   * 拉一次消息未读总数，决定标题栏消息图标上是否挂小红点。
+   * 未登录直接清空；失败静默（红点不是关键路径，不能因此打断启动）。
+   */
+  private refreshMsgUnread(): void {
+    if (!AuthService.isLogin()) {
+      MessageService.publishBadge(0);
+      return;
+    }
+    MessageService.loadUnread().catch((err: Error) => {
+      console.warn(`MuLiMessage badge failed: ${String(err)}`);
+    });
   }
 
   /** 标题栏头像：未登录显示占位图标，已登录显示真实头像 */
@@ -180,9 +217,80 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    CardMenuBus.unbind();
     if (this.bpObserver !== undefined) {
       this.bpObserver.unregister();
       this.bpObserver = undefined;
+    }
+  }
+
+  /**
+   * 菜单渲染状态的唯一入口：挂载 → 下一帧量高度 → 拉起入场。
+   *
+   * 入场 / 收场的补间不靠 animateTo，而是 VideoActionMenu 根节点上的 `.animation({ duration: 140 })`：
+   * 菜单挂在 Index 这棵树里，发起页的 animateTo 不一定管得到，
+   * 属性级动画只认「本组件属性变了」，跨不跨树都稳。
+   */
+  private applyMenu(spec: CardMenuSpec | null, on: boolean): void {
+    if (spec === null) {
+      this.clearMenuTimer();
+      this.menuSpec = null;
+      this.menuOn = false;
+      return;
+    }
+    if (this.menuSpec === null) {
+      // 首次挂载：先以透明态渲染一帧，再量真实高度、拉起（否则首帧就是终态，看不到动画）
+      this.clearMenuTimer();
+      this.menuSpec = spec;
+      this.menuOn = false;
+      this.menuTimer = setTimeout(() => {
+        this.menuTimer = -1;
+        this.fitMenuTop();
+        this.menuOn = true;
+      }, 32);
+      return;
+    }
+    this.menuSpec = spec;
+    if (on) {
+      this.menuOn = true;
+      return;
+    }
+    // 收场：等属性动画走完再真正卸载
+    this.menuOn = false;
+    this.clearMenuTimer();
+    this.menuTimer = setTimeout(() => {
+      this.menuTimer = -1;
+      CardMenuBus.hide();
+    }, MENU_ANIM_MS + 40);
+  }
+
+  private clearMenuTimer(): void {
+    if (this.menuTimer !== -1) {
+      clearTimeout(this.menuTimer);
+      this.menuTimer = -1;
+    }
+  }
+
+  /** 按菜单实测高度把顶端收进屏幕：下沿让开底部页签条，上沿不让进状态栏 */
+  private fitMenuTop(): void {
+    const spec: CardMenuSpec | null = this.menuSpec;
+    if (spec === null) {
+      return;
+    }
+    try {
+      const rect = componentUtils.getRectangleById(MENU_BOX_ID);
+      const height: number = this.getUIContext().px2vp(rect.size.height);
+      if (height <= 0) {
+        return;
+      }
+      const winHeight: number = this.getUIContext().px2vp(display.getDefaultDisplaySync().height);
+      const bottomInset: number = this.breakpoint === 'lg' ? 12 : TAB_BAR_HEIGHT + TAB_BAR_BOTTOM_MARGIN;
+      const maxTop: number = winHeight - height - bottomInset;
+      if (spec.top > maxTop) {
+        spec.top = Math.max(this.statusBarH + 12, maxTop);
+      }
+    } catch (err) {
+      console.warn(`MuLiIndex measure menu failed: ${String(err)}`);
     }
   }
 
@@ -261,12 +369,42 @@ struct Index {
     return 'fav';
   }
 
+  /** 路由参数 → 消息种类：MsgOpenParam 直传，或字符串兜底 */
+  private msgKindOf(param: Object): string {
+    if (param instanceof MsgOpenParam) {
+      return (param as MsgOpenParam).kind;
+    }
+    if (typeof param === 'string' && (param as string).length > 0) {
+      return param as string;
+    }
+    return MSG_KIND_REPLY;
+  }
+
   @Builder
-  titleIconButton(icon: Resource, label: string, action: () => void) {
+  titleIconButton(icon: Resource, label: string, action: () => void, badge: number = 0) {
     Row() {
-      SymbolGlyph(icon)
-        .fontSize(TITLE_ICON_SIZE)
-        .fontColor([$r('app.color.text_primary')])
+      /**
+       * 未读消息用系统「标记（Badge）」显示数字，而不是只点一颗红点：
+       * 参考官方「信息展示 - 标记」组件，count 超过 maxCount 时自动显示 99+，
+       * count <= 0 时组件本身不显示角标（无需外层判断）。
+       */
+      Badge({
+        count: badge,
+        position: BadgePosition.RightTop,
+        maxCount: 99,
+        style: {
+          badgeSize: 16,
+          fontSize: 10,
+          badgeColor: $r('app.color.danger'),
+          color: $r('app.color.text_on_brand'),
+          borderColor: this.chipMaterialOn ? $r('app.color.bg_page') : $r('app.color.title_chip_bg'),
+          borderWidth: 1
+        }
+      }) {
+        SymbolGlyph(icon)
+          .fontSize(TITLE_ICON_SIZE)
+          .fontColor([$r('app.color.text_primary')])
+      }
     }
     .width(TITLE_ICON_HIT)
     .height(TITLE_ICON_HIT)
@@ -369,7 +507,7 @@ struct Index {
       }
       this.titleIconButton($r('sys.symbol.bell'), '消息', () => {
         this.openMessage();
-      })
+      }, this.msgUnreadTotal)
     }
     .width('100%')
     .height(TITLE_ICON_HIT)
@@ -438,6 +576,8 @@ struct Index {
       })
     } else if (name === 'message') {
       MessagePage({ pathStack: this.pathStack })
+    } else if (name === 'msgfeed') {
+      MsgFeedPage({ pathStack: this.pathStack, kind: this.msgKindOf(param) })
     } else if (name === 'mine') {
       MineRoutePage({ pathStack: this.pathStack, topInset: this.topInset, statusBarH: this.statusBarH })
     } else if (name === 'publish') {
@@ -462,8 +602,6 @@ struct Index {
       SettingsDetailPage({ pathStack: this.pathStack, section: SECTION_PLAYER })
     } else if (name === 'settings_playpage') {
       SettingsDetailPage({ pathStack: this.pathStack, section: SECTION_PLAYPAGE })
-    } else if (name === 'settings_dynamic') {
-      SettingsDetailPage({ pathStack: this.pathStack, section: SECTION_DYNAMIC })
     } else if (name === 'user') {
       UserRoutePage({
         pathStack: this.pathStack, mid: this.midOf(param), topInset: this.topInset, statusBarH: this.statusBarH
@@ -575,11 +713,38 @@ struct Index {
       .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
       .navDestination(this.pageMap)
       .backgroundColor($r('app.color.bg_page'))
+
+      /**
+       * 卡片长按浮起菜单：排在 HdsNavigation **之后**，于是盖住标题栏与底部页签条。
+       * 全屏模糊 + 压暗由组件内部的根 Stack 负责，这里只决定「什么时候挂」。
+       */
+      if (this.menuSpec !== null) {
+        this.menuLayer()
+      }
     }
     .alignContent(Alignment.TopStart)
     .width('100%')
     .height('100%')
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+  }
+
+  /** 浮起菜单这一层：数据来自发起页（HomePage），点任意项或空白都回到发起页收场 */
+  @Builder
+  menuLayer() {
+    if (this.menuSpec !== null) {
+      VideoActionMenu({
+        title: this.menuSpec.title,
+        subtitle: this.menuSpec.subtitle,
+        cover: this.menuSpec.cover,
+        topOffset: this.menuSpec.top,
+        menuOn: this.menuOn,
+        actions: this.menuSpec.actions,
+        rows: this.menuSpec.rows,
+        onDismiss: () => {
+          CardMenuBus.dismiss();
+        }
+      })
+    }
   }
 
   /** 页签切换总入口：入口型页签压二级页并回退选中态，其余正常切页 */

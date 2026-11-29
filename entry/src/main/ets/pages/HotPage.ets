@@ -1,4 +1,5 @@
 import { BOTTOM_PAD_LG, BOTTOM_PAD_PHONE, CARD_RADIUS, PAGE_PADDING } from '../common/DesignSpec';
+import { pushParamPage } from '../common/AppNav';
 import { VideoCard, VideoOpenParam } from '../model/BiliModels';
 import { HOT_CAROUSEL_COUNT, HOT_CATEGORIES, HotCategory, HotService } from '../services/HotService';
 import { StateView } from '../components/StateView';
@@ -76,7 +77,7 @@ export struct HotPage {
       this.toast('播放页暂不可用');
       return;
     }
-    this.pathStack.pushPathByName('video', new VideoOpenParam(item.bvid, item.aid, item.cid));
+    pushParamPage(this.pathStack, 'video', new VideoOpenParam(item.bvid, item.aid, item.cid));
   }
 
   /** 切换分类：立即重载该分区榜，并把轮播与列表都滚回顶部 */
