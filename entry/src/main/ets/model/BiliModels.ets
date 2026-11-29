@@ -339,6 +339,23 @@ export class VideoOpenParam {
    * 进入播放页后自动切到评论 Tab 并展开评论输入框（V2.1.2：动态卡片上的「评论」按钮）。
    */
   focusComment: boolean = false;
+  /**
+   * 进入播放页后定位到某条评论（V2.1.4：消息中心点「回复我的 / 收到的赞」）。
+   *
+   * 存的是**顶层评论**的 rpid（接口 root_id；root_id 为 0 时退到 source_id），
+   * 播放页会切到评论区、把这条评论滚进视野并短暂高亮。
+   */
+  focusRpid: string = '';
+  /** 要顺带展开的楼中楼子回复 rpid（消息里的 comment_secondary_id / target_id） */
+  focusSubRpid: string = '';
+  /**
+   * 备选定位 rpid（V2.1.5）。
+   *
+   * 消息里的三个 id 不一定都能当「顶层评论」用：root_id 为 0 时退到 source_id，
+   * 而 source_id 有时是一条**楼中楼回复**——拿它去查顶层会失败。
+   * 这里带上另一个候选（root / native_uri 里的 root），第一个查不到就换它，定位成功率因此高得多。
+   */
+  focusAltRpid: string = '';
 
   constructor(bvid: string, aid: number, cid: number) {
     this.bvid = bvid;

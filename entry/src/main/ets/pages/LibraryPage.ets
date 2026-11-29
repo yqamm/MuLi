@@ -1,4 +1,5 @@
 import { HdsNavDestination, ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit';
+import { pushParamPage } from '../common/AppNav';
 import { LengthMetrics } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { systemShare } from '@kit.ShareKit';
@@ -24,6 +25,8 @@ const ROW_COVER_H: number = 74;
 const ROW_HEIGHT: number = 94;
 /** 左滑动作区单个按钮的宽度（vp）：两个按钮 = 分享 + 移除 */
 const SWIPE_ACTION_W: number = 68;
+/** 版块内搜索输入框的组件 id：动态挂载的浮层里 defaultFocus 不生效，只能按 id 申请焦点 */
+const SEARCH_INPUT_ID: string = 'muli_library_search_input';
 
 /**
  * 我的收藏 / 观看历史 / 稍后再看（二级路由 name = 'library'）。
@@ -53,6 +56,13 @@ export struct LibraryPage {
   @State noteText: string = '';
   @State hasMore: boolean = false;
   @State loggedIn: boolean = false;
+  /** 搜索条是否展开（V2.1.4）：右上角放大镜打开，按关键词搜当前版块 */
+  @State searchVisible: boolean = false;
+  /** 输入框里的关键词（点「搜索」或回车才提交，避免每敲一个字就发请求） */
+  @State searchDraft: string = '';
+  /** 当前列表是不是搜索结果（决定底部提示与上拉加载是否可用） */
+  @State searchActive: boolean = false;
+  @State searching: boolean = false;
   @StorageLink('loginTick') @Watch('onLoginTick') loginTick: number = 0;
   /** 收藏夹分页页码（从 1 开始） */
   private favPage: number = 1;
@@ -61,6 +71,10 @@ export struct LibraryPage {
   private nextViewAt: number = 0;
   /** 本机记录被用户移除后本次会话内不再显示（服务端历史里可能还有同一条） */
   private hidden: Array<string> = [];
+  /** 搜索前的列表与分页状态：结束搜索时原样恢复（不必重新请求） */
+  private searchBackup: Array<LibraryItem> = [];
+  private searchBackupPage: number = 1;
+  private searchBackupMore: boolean = false;
   private scroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
@@ -107,6 +121,9 @@ export struct LibraryPage {
     if (this.loading) {
       return;
     }
+    // 重新拉列表就退出搜索态：搜到一半下拉刷新，不该还停在那份旧快照上
+    this.searchActive = false;
+    this.searchBackup = [];
     this.loading = true;
     this.errorText = '';
     this.noteText = '';
@@ -190,6 +207,10 @@ export struct LibraryPage {
 
   /** 上拉加载下一页：收藏按页码、历史按游标，稍后再看一次给全量所以没有下一页 */
   private async loadMore(): Promise<void> {
+    // 搜索结果是一次性的全量命中，没有下一页
+    if (this.searchActive) {
+      return;
+    }
     if (!this.hasMore || this.loadingMore || this.loading) {
       return;
     }
@@ -248,12 +269,182 @@ export struct LibraryPage {
     this.scroller.scrollEdge(Edge.Top);
   }
 
+  // ---------------- 版块内搜索（V2.1.4） ----------------
+
+  /** 打开搜索条：从放大镜那一头向左展开，输入框自动聚焦，直接就能打字搜 */
+  private openSearch(): void {
+    if (this.needLogin()) {
+      this.toast('登录后才能搜索这个版块');
+      return;
+    }
+    this.getUIContext().animateTo({ duration: 180, curve: Curve.FastOutSlowIn }, () => {
+      this.searchVisible = true;
+    });
+    // 浮层是这一帧才建的：等挂载后把焦点送进去，键盘才会随之弹出（defaultFocus 动态浮层里不生效）
+    setTimeout(() => {
+      try {
+        this.getUIContext().getFocusController().requestFocus(SEARCH_INPUT_ID);
+      } catch (err) {
+        // 申请不到焦点也能手点输入框
+      }
+    }, 80);
+  }
+
+  /** 收起搜索条：结束搜索并恢复完整列表（点搜索条以外任意位置也走这里） */
+  private closeSearch(): void {
+    this.getUIContext().animateTo({ duration: 160, curve: Curve.FastOutSlowIn }, () => {
+      this.searchVisible = false;
+    });
+    this.clearSearch();
+  }
+
+  /**
+   * 执行搜索。
+   *
+   * 收藏夹走服务端 keyword（网页端收藏夹搜索用的同一个接口 /x/v3/fav/resource/list），只匹配标题；
+   * 观看历史与稍后再看的接口没有搜索参数，就在当前已加载的列表里按标题 / UP 名过滤，
+   * 不偷偷把「只搜了已加载部分」说成「全量搜不到」—— 提示里写清是在本机列表里找。
+   */
+  private async runSearch(): Promise<void> {
+    const word: string = this.searchDraft.trim();
+    if (word.length === 0) {
+      this.clearSearch();
+      return;
+    }
+    if (!this.searchActive) {
+      this.searchBackup = this.items.slice();
+      this.searchBackupPage = this.favPage;
+      this.searchBackupMore = this.hasMore;
+    }
+    this.searching = true;
+    try {
+      if (this.kind === KIND_FAV) {
+        const page = await LibraryService.favMedias(this.folderId, 1, word);
+        this.items = page.items;
+        this.hasMore = false;
+      } else {
+        const lower: string = word.toLowerCase();
+        const hits: Array<LibraryItem> = [];
+        for (let i = 0; i < this.searchBackup.length; i++) {
+          const item: LibraryItem = this.searchBackup[i];
+          const title: string = item.card.title.toLowerCase();
+          const author: string = item.card.author.toLowerCase();
+          if (title.indexOf(lower) >= 0 || author.indexOf(lower) >= 0) {
+            hits.push(item);
+          }
+        }
+        this.items = hits;
+        this.hasMore = false;
+      }
+      this.searchActive = true;
+      this.scroller.scrollEdge(Edge.Top);
+    } catch (err) {
+      this.toast(err instanceof Error ? err.message : '搜索失败');
+      return;
+    } finally {
+      this.searching = false;
+    }
+    this.toast(this.items.length > 0
+      ? `找到 ${this.items.length} 条`
+      : `没有匹配「${word}」的${this.kind === KIND_FAV ? '收藏' : '记录'}`);
+  }
+
+  /** 结束搜索：恢复搜索前的列表与分页状态（不重新请求） */
+  private clearSearch(): void {
+    this.searchDraft = '';
+    if (!this.searchActive) {
+      return;
+    }
+    this.items = this.searchBackup;
+    this.favPage = this.searchBackupPage;
+    this.hasMore = this.searchBackupMore;
+    this.searchActive = false;
+    this.scroller.scrollEdge(Edge.Top);
+  }
+
+  /**
+   * 版块内搜索条（V2.1.4）。
+   *
+   * 点标题栏的放大镜，从右侧那一头向左铺满一条搜索栏，输入框自动聚焦、直接就能搜；
+   * 不再挂「取消」按钮 —— 点搜索条以外的任意位置就是取消（见 build 里的整屏透明层）。
+   * 搜索期间标题栏的标题 / 放大镜 / 返回键都收起，这一条自己就是标题栏。
+   */
+  @Builder
+  searchBar() {
+    Row({ space: 8 }) {
+      Row({ space: 6 }) {
+        SymbolGlyph($r('sys.symbol.magnifyingglass'))
+          .fontSize(16)
+          .fontColor([$r('app.color.text_tertiary')])
+        TextInput({
+          placeholder: this.kind === KIND_FAV ? '搜索收藏的视频标题' : '搜索标题或 UP 主',
+          text: this.searchDraft
+        })
+          .id(SEARCH_INPUT_ID)
+          .layoutWeight(1)
+          .height(40)
+          .fontSize(14)
+          .padding(0)
+          .backgroundColor(Color.Transparent)
+          .placeholderColor($r('app.color.text_tertiary'))
+          .enterKeyType(EnterKeyType.Search)
+          .onChange((value: string) => {
+            this.searchDraft = value;
+          })
+          .onSubmit(() => {
+            this.runSearch();
+          })
+      }
+      .layoutWeight(1)
+      .height(40)
+      .padding({ left: 12, right: 12 })
+      .backgroundColor($r('app.color.bg_field'))
+      .borderRadius(20)
+      .alignItems(VerticalAlign.Center)
+
+      Row() {
+        if (this.searching) {
+          LoadingProgress()
+            .width(18)
+            .height(18)
+            .color($r('app.color.text_on_brand'))
+        } else {
+          Text('搜索')
+            .fontSize(13)
+            .fontColor($r('app.color.text_on_brand'))
+        }
+      }
+      .width(56)
+      .height(40)
+      .justifyContent(FlexAlign.Center)
+      .backgroundColor($r('app.color.brand_primary'))
+      .borderRadius(20)
+      .onClick(() => {
+        if (!this.searching) {
+          this.runSearch();
+        }
+      })
+    }
+    .width('100%')
+    // 上下各 8vp：整条高度正好等于标题栏（56vp），展开后就长在标题栏的位置上，不额外占地方
+    .padding({ left: PAGE_PADDING, right: PAGE_PADDING, top: 8, bottom: 8 })
+    .backgroundColor($r('app.color.bg_page'))
+    .alignItems(VerticalAlign.Center)
+    // 不给整条挂 onClick：默认命中测试本身就挡住下面那层「点其余位置取消」，
+    // 从右（放大镜那一头）向左展开
+    .transition(TransitionEffect.asymmetric(
+      TransitionEffect.move(TransitionEdge.END).combine(TransitionEffect.OPACITY)
+        .animation({ duration: 180, curve: Curve.FastOutSlowIn }),
+      TransitionEffect.OPACITY.animation({ duration: 120, curve: Curve.FastOutSlowIn })
+    ))
+  }
+
   private openVideo(item: LibraryItem): void {
     if (this.pathStack === undefined) {
       this.toast('播放页暂不可用');
       return;
     }
-    this.pathStack.pushPathByName('video',
+    pushParamPage(this.pathStack, 'video',
       new VideoOpenParam(item.card.bvid, item.card.aid, item.card.cid));
   }
 
@@ -625,7 +816,8 @@ export struct LibraryPage {
   @Builder
   listBody() {
     List({ scroller: this.scroller }) {
-      // 标题栏是透明浮层（HdsNavDestination），列表要自己让出这条高度，否则首条内容顶到状态栏
+      // 标题栏是透明浮层（HdsNavDestination），列表要自己让出这条高度，否则首条内容顶到状态栏；
+      // 搜索栏与标题栏同高同位，展开时不用再额外让地方
       ListItem() {
         Row()
           .width('100%')
@@ -735,6 +927,9 @@ export struct LibraryPage {
   }
 
   private emptyText(): string {
+    if (this.searchActive) {
+      return '没有匹配的内容';
+    }
     if (this.kind === KIND_FAV) {
       return '这个收藏夹还是空的';
     }
@@ -745,6 +940,9 @@ export struct LibraryPage {
   }
 
   private emptyHint(): string {
+    if (this.searchActive) {
+      return '换个关键词试试，或结束搜索回到完整列表';
+    }
     if (this.kind === KIND_FAV) {
       return '在播放页点「收藏」就能把视频放进来';
     }
@@ -756,19 +954,55 @@ export struct LibraryPage {
 
   build() {
     HdsNavDestination() {
-      Refresh({ refreshing: $$this.refreshing }) {
-        this.listBody()
+      Stack({ alignContent: Alignment.TopStart }) {
+        Refresh({ refreshing: $$this.refreshing }) {
+          this.listBody()
+        }
+        .width('100%')
+        .height('100%')
+        .onRefreshing(() => {
+          this.refreshing = true;
+          this.loadFirst();
+        })
+
+        // 搜索栏铺在整页之上：点放大镜从右向左展开，点栏外任意位置即取消（不再有「取消」按钮）
+        if (this.searchVisible) {
+          Stack({ alignContent: Alignment.TopStart }) {
+            // 整屏透明层：接住搜索栏以外的所有点击 —— 点一下就退出搜索并恢复完整列表
+            Column()
+              .width('100%')
+              .height('100%')
+              .backgroundColor(Color.Transparent)
+              .onClick(() => {
+                this.closeSearch();
+              })
+            this.searchBar()
+          }
+          .width('100%')
+          .height('100%')
+          .transition(TransitionEffect.OPACITY.animation({ duration: 120 }))
+        }
       }
       .width('100%')
       .height('100%')
-      .onRefreshing(() => {
-        this.refreshing = true;
-        this.loadFirst();
-      })
     }
     .titleBar({
       content: {
-        title: { mainTitle: this.titleText() }
+        // 搜索态：标题与放大镜一起收起，这一条整条交给搜索栏，看起来就是标题栏向左展开成搜索框
+        title: { mainTitle: this.searchVisible ? '' : this.titleText() },
+        menu: {
+          value: this.searchVisible ? [] : [
+            {
+              content: {
+                icon: $r('sys.symbol.magnifyingglass'),
+                label: '搜索本版块',
+                action: () => {
+                  this.openSearch();
+                }
+              }
+            }
+          ]
+        }
       },
       style: {
         originalStyle: {
@@ -797,7 +1031,8 @@ export struct LibraryPage {
         }
       }
     })
-    .hideBackButton(false)
+    // 搜索态隐藏返回键：这一条整条是搜索栏，退出搜索靠点栏外任意位置
+    .hideBackButton(this.searchVisible)
     .bindToScrollable([this.scroller])
     .backgroundColor($r('app.color.bg_page'))
   }

@@ -14,14 +14,10 @@ const PARTITION_COLUMNS: number = 4;
 const PARTITION_CELL_HEIGHT: number = 44;
 const PARTITION_GAP: number = 8;
 
-/** 二级页分区标识：与路由名一一对应（settings_appearance / settings_player / settings_playpage / settings_dynamic） */
+/** 二级页分区标识：与路由名一一对应（settings_appearance / settings_player / settings_playpage） */
 export const SECTION_APPEARANCE: string = 'appearance';
 export const SECTION_PLAYER: string = 'player';
 export const SECTION_PLAYPAGE: string = 'playpage';
-/** 播放 → 动态（V2.1.2）：动态页专用的展示项 */
-export const SECTION_DYNAMIC: string = 'dynamic';
-/** 设置二级页内部跳转的路由名（与 Index.pageMap 对齐） */
-export const ROUTE_SETTINGS_DYNAMIC: string = 'settings_dynamic';
 
 /**
  * 设置二级细则页（V2.0.5）。
@@ -32,7 +28,7 @@ export const ROUTE_SETTINGS_DYNAMIC: string = 'settings_dynamic';
  *
  * 分组：
  * - appearance：底部隐藏 / 默认启动页 / UP 主过长名称 / 播放区顶部沉浸 / 增量颜色
- * - player：播放质量 · 播放行为 · 过滤词 · 推荐（占位）+ 推荐页卡片布局（即时生效）
+ * - player：播放质量 · 播放行为 · 过滤词 · 推荐版块 · 动态版块（即时生效）
  * - playpage：显示 List、跟随界面移动隐藏、显示分区（4 列块状勾选）
  *
  * 所有改动即时写入 AppStorage（其他页面 @StorageLink 订阅）并落盘 preferences。
@@ -59,6 +55,13 @@ export struct SettingsDetailPage {
   @StorageLink(AppPrefs.KEY_SHOW_IP) showIpLocation: boolean = true;
   /** 动态页快捷入口行数（V2.1.2）：0 = 1 行，1 = 2 行 */
   @StorageLink(AppPrefs.KEY_DYN_QUICK_ROWS) dynQuickRows: number = 0;
+  /** 推荐流过滤直播卡（V2.1.4，默认关） */
+  @StorageLink(AppPrefs.KEY_REC_HIDE_LIVE) recHideLive: boolean = false;
+  /** 画中画四开关（V2.1.3 补充）：与播放区「设置 - 画中画」共享同一批 key，任一处改另一处即时同步 */
+  @StorageLink(AppPrefs.KEY_PIP_ENABLED) pipEnabled: boolean = true;
+  @StorageLink(AppPrefs.KEY_PIP_AUTO_ENTER) pipAutoEnter: boolean = false;
+  @StorageLink(AppPrefs.KEY_PIP_KEEP_PLAYING) pipKeepPlaying: boolean = true;
+  @StorageLink(AppPrefs.KEY_PIP_DANMAKU) pipDanmaku: boolean = false;
   /** 播放器偏好（与播放页共用同一个 preferences store，两边改一处即同步） */
   @State quality: number = 0;
   @State filterRecommend: string = '';
@@ -171,9 +174,6 @@ export struct SettingsDetailPage {
     }
     if (this.section === SECTION_PLAYPAGE) {
       return '播放页 · List 分区';
-    }
-    if (this.section === SECTION_DYNAMIC) {
-      return '动态';
     }
     return '外观 · 通用设置';
   }
@@ -321,52 +321,6 @@ export struct SettingsDetailPage {
       .alignItems(VerticalAlign.Center)
       .onClick(() => {
         this.toast(`${title}：详细设置在播放页「设置」中调整`);
-      })
-
-      this.rowDivider(isLast)
-    }
-    .width('100%')
-  }
-
-  /**
-   * 可跳转行：右侧箭头 + 摘要，点击进入同体系的另一个二级分区（V2.1.2「播放 → 动态」）。
-   * 与 navRow 的区别是 navRow 只弹 toast 占位，这里真的会 push。
-   */
-  @Builder
-  linkRow(title: string, hint: string, summary: string, route: string, isLast: boolean) {
-    Column() {
-      Row({ space: 6 }) {
-        Column({ space: 3 }) {
-          Text(title)
-            .fontSize(15)
-            .fontColor($r('app.color.text_primary'))
-          if (hint.length > 0) {
-            Text(hint)
-              .fontSize(11)
-              .fontColor($r('app.color.text_tertiary'))
-              .maxLines(2)
-          }
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-
-        if (summary.length > 0) {
-          Text(summary)
-            .fontSize(13)
-            .fontColor($r('app.color.text_secondary'))
-            .maxLines(1)
-        }
-
-        SymbolGlyph($r('sys.symbol.chevron_right'))
-          .fontSize(13)
-          .fontColor([$r('app.color.text_tertiary')])
-      }
-      .width('100%')
-      .constraintSize({ minHeight: ROW_HEIGHT })
-      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-      .alignItems(VerticalAlign.Center)
-      .onClick(() => {
-        this.goSection(route);
       })
 
       this.rowDivider(isLast)
@@ -552,14 +506,6 @@ export struct SettingsDetailPage {
     }
   }
 
-  /** 跳转到本页的其它分区（如 播放 → 动态），保证返回栈仍在本设置体系内 */
-  private goSection(route: string): void {
-    if (this.pathStack === undefined) {
-      return;
-    }
-    this.pathStack.pushPathByName(route, '');
-  }
-
   // ---------- 分组 ----------
 
   /** 外观 · 通用设置：全局观感与通用行为 */
@@ -589,17 +535,16 @@ export struct SettingsDetailPage {
   }
 
   /**
-   * 动态分组（V2.1.2）：从「播放器」二级进二级。
+   * 动态版块（V2.1.3）：与推荐版块平级的独立分组，只放动态页展示项。
    *
-   * 规格要求是「设置-播放增加 `动态` 二级条目，再在其内部添加 `快捷入口行数`」，
-   * 所以这里在播放器分组放一个可跳转的 linkRow，真正的开关在 SECTION_DYNAMIC 页里。
+   * 之前是「播放器」里的 linkRow → 单独的二级页（SECTION_DYNAMIC），
+   * 规格要求合成为一页，所以收敛成一行下拉，说明文字一并去掉。
    */
   @Builder
   dynamicGroup() {
     Column() {
-      this.menuRow('快捷入口行数', '动态页顶部快捷 UP 主一屏显示几行，每行 4 个头像',
-        AppPrefs.KEY_DYN_QUICK_ROWS, AppPrefs.dynQuickRowLabel(this.dynQuickRows),
-        AppPrefs.DYN_QUICK_ROW_LABELS, true)
+      this.menuRow('快捷入口行数', '', AppPrefs.KEY_DYN_QUICK_ROWS,
+        AppPrefs.dynQuickRowLabel(this.dynQuickRows), AppPrefs.DYN_QUICK_ROW_LABELS, true)
     }
     .width('100%')
     .backgroundColor($r('app.color.bg_card'))
@@ -610,17 +555,23 @@ export struct SettingsDetailPage {
    * 播放器分组（V2.1.0）。
    *
    * - 播放质量：档位与播放页设置面板共用 PlayerPrefs.QUALITIES，任一处修改两边同步；
-   * - 播放行为：只保留「后台播放 / 小窗」，自动连播由播放模式控制，不再重复一句小字；
+   * - 播放行为：V2.1.3 起换成画中画四个开关（原来的 navRow 占位已删），
+   *   与播放区「设置 - 画中画」共用 AppStorage key，任一处改动另一处即时同步；
    * - 过滤词拆成两条：推荐视频过滤（标题命中即不推荐）、视频弹幕过滤（命中不上屏）；
-   * - 卡片布局保持原条目。
+   * - 卡片布局保持原条目。动态页展示项已移到下面的「动态版块」分组。
    */
   @Builder
   playerGroup() {
     Column() {
       this.qualityRow()
-      this.navRow('播放行为', '后台播放、小窗', false)
-      this.linkRow('动态', '动态页展示项：快捷入口行数', AppPrefs.dynQuickRowLabel(this.dynQuickRows),
-        ROUTE_SETTINGS_DYNAMIC, false)
+      this.toggleRow('后台画中画', '关闭后不再进入小窗，切到后台也不会继续播放',
+        AppPrefs.KEY_PIP_ENABLED, this.pipEnabled, false)
+      this.toggleRow('回到桌面或切换应用自动画中画', '开启后自动开启画中画，否则为手动开启。',
+        AppPrefs.KEY_PIP_AUTO_ENTER, this.pipAutoEnter, false)
+      this.toggleRow('进入/退出画中画不自动暂停', '关闭后，进入或退出画中画时视频自动暂停',
+        AppPrefs.KEY_PIP_KEEP_PLAYING, this.pipKeepPlaying, false)
+      this.toggleRow('画中画显示弹幕', '开启后，画中画将显示视频弹幕',
+        AppPrefs.KEY_PIP_DANMAKU, this.pipDanmaku, false)
       this.textRow('推荐视频过滤', '关键词以中文逗号「，」隔开，标题命中的视频不再推荐', 'recommend', false)
       this.textRow('视频弹幕过滤', '关键词以中文逗号「，」隔开，命中的弹幕不会显示', 'danmaku', false)
       this.menuRow('卡片布局', '推荐页即时生效', AppPrefs.KEY_CARD_LAYOUT,
@@ -631,7 +582,7 @@ export struct SettingsDetailPage {
     .borderRadius(CARD_RADIUS)
   }
 
-  /** 推荐分组：下拉刷新保存 / 刷新数目 / 视频展示（竖屏化视频混排） */
+  /** 推荐分组：下拉刷新保存 / 刷新数目 / 视频展示（竖屏化视频混排）/ 直播卡片 */
   @Builder
   recommendGroup() {
     Column() {
@@ -639,7 +590,9 @@ export struct SettingsDetailPage {
         AppPrefs.KEY_REC_SAVE, this.recSave, false)
       this.recCountRow()
       this.toggleRow('竖屏视频展示', '开启后竖屏化视频也会在推荐页其他视频混乱展示，并在播放量数前标注「竖屏」',
-        AppPrefs.KEY_SHOW_VERTICAL, this.showVertical, true)
+        AppPrefs.KEY_SHOW_VERTICAL, this.showVertical, false)
+      this.toggleRow('直播卡片不混入', '开启后，直播有关卡片不混入推荐页',
+        AppPrefs.KEY_REC_HIDE_LIVE, this.recHideLive, true)
     }
     .width('100%')
     .backgroundColor($r('app.color.bg_card'))
@@ -827,20 +780,13 @@ export struct SettingsDetailPage {
             if (this.section === SECTION_PLAYER) {
               this.sectionLabel('播放器')
               this.playerGroup()
-              this.sectionLabel('推荐')
+              this.sectionLabel('推荐版块')
               this.recommendGroup()
+              this.sectionLabel('动态版块')
+              this.dynamicGroup()
             } else if (this.section === SECTION_PLAYPAGE) {
               this.sectionLabel('播放页 · List 分区')
               this.playPageGroup()
-            } else if (this.section === SECTION_DYNAMIC) {
-              this.sectionLabel('动态')
-              this.dynamicGroup()
-              this.sectionLabel('提示')
-              Text('快捷入口行数会同时影响手机与平板；每行固定 4 个头像，两行即 8 个。')
-                .width('100%')
-                .fontSize(11)
-                .fontColor($r('app.color.text_tertiary'))
-                .padding({ left: PAGE_PADDING + 4, right: PAGE_PADDING + 4, bottom: 8 })
             } else {
               this.sectionLabel('外观 · 通用设置')
               this.appearanceGroup()

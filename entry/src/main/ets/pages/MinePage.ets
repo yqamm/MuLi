@@ -1,3 +1,4 @@
+import { pushParamPage } from '../common/AppNav';
 import {
   BOTTOM_PAD_LG, BOTTOM_PAD_PHONE, CARD_RADIUS, MINE_AVATAR_SIZE, MINE_COVER_HEIGHT, PAGE_PADDING,
   TITLE_BAR_HEIGHT
@@ -122,7 +123,7 @@ export struct MinePage {
   /** 我的收藏 / 观看历史 / 稍后再看：同一页按 kind 区分 */
   private openLibrary(kind: string): void {
     if (this.pathStack !== undefined) {
-      this.pathStack.pushPathByName('library', kind);
+      pushParamPage(this.pathStack, 'library', kind);
     }
   }
 

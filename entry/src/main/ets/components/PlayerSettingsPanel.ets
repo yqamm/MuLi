@@ -1,5 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { PlayerPrefs } from '../services/PlayerPrefs';
+import { AppPrefs } from '../services/AppPrefs';
 
 const ROW_HEIGHT: number = 50;
 
@@ -11,11 +12,15 @@ const ROW_HEIGHT: number = 50;
  * - 每个设置项一行，需要多选的行点击后在**行下方就地展开**选项列表（手风琴式向下写法），
  *   与旧版播放器的下拉菜单逻辑一致，但方向朝下、不再浮空。
  *
- * 分组：基础（清晰度 / 续播 / 迷你进度条 / 手势）、播放行为（长按倍速 / 播放模式 / 偏好）、
+ * 分组：基础（清晰度 / 续播 / 迷你进度条 / 手势）、播放行为（长按倍速 / 播放模式 / 偏好 / 画中画四项）、
  * 弹幕设置（总开关 / 过滤词 / 显示区域 / 不透明度 / 字号 / 滚动速度，改动由播放页即时应用）。
  *
  * 边界（V2.1.0）：应用级设置（竖屏视频展示、推荐视频过滤词）只留在「我的 - 设置 - 播放页」，
  * 播放区设置面板不再重复出现，避免同一个开关两处入口、状态互相打架。
+ *
+ * 配色（V2.1.3）：本面板现在挂在系统级材质的半模态里，材质本身是半透明白，
+ * 原本的 text_tertiary（#9499A0）压在上面几乎看不见，所以说明文字统一改成 text_primary，
+ * 层级只靠字号（14 标题 / 12 分组名 / 11 说明）+ 字号以外不再用颜色降级；箭头图标保持 text_secondary。
  */
 @Component
 export struct PlayerSettingsPanel {
@@ -42,6 +47,14 @@ export struct PlayerSettingsPanel {
   @State danmakuOpacityValue: number = 1;
   @State danmakuSizeValue: number = 18;
   @State danmakuSpeedValue: number = 1;
+  /**
+   * 画中画四开关（V2.1.3 补充）：走 AppStorage（AppPrefs），
+   * 与「我的 - 设置 - 播放器」里的同名开关是同一批 key，两边任一处切换另一处即时更新。
+   */
+  @StorageLink(AppPrefs.KEY_PIP_ENABLED) pipEnabled: boolean = true;
+  @StorageLink(AppPrefs.KEY_PIP_AUTO_ENTER) pipAutoEnter: boolean = false;
+  @StorageLink(AppPrefs.KEY_PIP_KEEP_PLAYING) pipKeepPlaying: boolean = true;
+  @StorageLink(AppPrefs.KEY_PIP_DANMAKU) pipDanmaku: boolean = false;
 
   aboutToAppear(): void {
     this.qualityValue = this.prefs.quality;
@@ -119,6 +132,15 @@ export struct PlayerSettingsPanel {
     this.onChanged(key, value);
   }
 
+  /**
+   * 应用级开关：先写 AppStorage（同 key 的 @StorageLink 一起刷新），再落盘。
+   * 画中画四项走这条路径，设置页与这里才能双向同步。
+   */
+  private commitAppBoolean(key: string, value: boolean): void {
+    AppStorage.setOrCreate(key, value);
+    AppPrefs.save(this.context(), key, value);
+  }
+
   private toast(text: string): void {
     try {
       this.getUIContext().getPromptAction().showToast({ message: text, duration: 1600 });
@@ -190,7 +212,7 @@ export struct PlayerSettingsPanel {
       .width('100%')
       .fontSize(12)
       .fontWeight(FontWeight.Medium)
-      .fontColor($r('app.color.text_tertiary'))
+      .fontColor($r('app.color.text_primary'))
       .padding({ top: 18, bottom: 6 })
   }
 
@@ -203,7 +225,7 @@ export struct PlayerSettingsPanel {
           .fontColor($r('app.color.text_primary'))
         Text(hint)
           .fontSize(11)
-          .fontColor($r('app.color.text_tertiary'))
+          .fontColor($r('app.color.text_primary'))
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
@@ -239,6 +261,41 @@ export struct PlayerSettingsPanel {
     .border({ width: { bottom: 1 }, color: $r('app.color.divider') })
   }
 
+  /**
+   * 应用级开关行（画中画四项）：写 AppStorage + AppPrefs，
+   * 不能复用上面那个 toggleRow（它只认 PlayerPrefs 的字段）。
+   */
+  @Builder
+  appToggleRow(title: string, hint: string, key: string, checked: boolean) {
+    Row() {
+      Column({ space: 2 }) {
+        Text(title)
+          .fontSize(14)
+          .fontColor($r('app.color.text_primary'))
+        if (hint.length > 0) {
+          Text(hint)
+            .fontSize(11)
+            .fontColor($r('app.color.text_primary'))
+            .maxLines(2)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      Toggle({ type: ToggleType.Switch, isOn: checked })
+        .selectedColor($r('app.color.brand_primary'))
+        .onChange((value: boolean) => {
+          this.commitAppBoolean(key, value);
+        })
+    }
+    .width('100%')
+    .constraintSize({ minHeight: ROW_HEIGHT })
+    .padding({ top: 8, bottom: 8 })
+    .alignItems(VerticalAlign.Center)
+    .border({ width: { bottom: 1 }, color: $r('app.color.divider') })
+  }
+
   @Builder
   optionMenu(key: string, options: Array<string>, selectedIndex: number) {
     Menu() {
@@ -263,7 +320,7 @@ export struct PlayerSettingsPanel {
           if (hint.length > 0) {
             Text(hint)
               .fontSize(11)
-              .fontColor($r('app.color.text_tertiary'))
+              .fontColor($r('app.color.text_primary'))
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
@@ -278,7 +335,7 @@ export struct PlayerSettingsPanel {
 
         SymbolGlyph($r('sys.symbol.chevron_down'))
           .fontSize(13)
-          .fontColor([$r('app.color.text_tertiary')])
+          .fontColor([$r('app.color.text_secondary')])
           .margin({ left: 4 })
       }
       .width('100%')
@@ -325,7 +382,7 @@ export struct PlayerSettingsPanel {
             .fontColor($r('app.color.text_primary'))
           Text(hint)
             .fontSize(11)
-            .fontColor($r('app.color.text_tertiary'))
+            .fontColor($r('app.color.text_primary'))
             .maxLines(2)
         }
         .layoutWeight(1)
@@ -333,14 +390,14 @@ export struct PlayerSettingsPanel {
 
         Text(this.filterSummary())
           .fontSize(12)
-          .fontColor($r('app.color.text_tertiary'))
+          .fontColor($r('app.color.text_primary'))
           .maxLines(1)
           .constraintSize({ maxWidth: '38%' })
 
         SymbolGlyph(this.filterEditing
           ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
           .fontSize(13)
-          .fontColor([$r('app.color.text_tertiary')])
+          .fontColor([$r('app.color.text_secondary')])
           .margin({ left: 4 })
       }
       .width('100%')
@@ -398,7 +455,7 @@ export struct PlayerSettingsPanel {
             .fontColor($r('app.color.text_primary'))
           Text('切换后重新载入播放地址；未登录时服务端可能回落到 720P')
             .fontSize(11)
-            .fontColor($r('app.color.text_tertiary'))
+            .fontColor($r('app.color.text_primary'))
             .maxLines(2)
         }
         .layoutWeight(1)
@@ -411,7 +468,7 @@ export struct PlayerSettingsPanel {
 
         SymbolGlyph($r('sys.symbol.chevron_down'))
           .fontSize(13)
-          .fontColor([$r('app.color.text_tertiary')])
+          .fontColor([$r('app.color.text_secondary')])
           .margin({ left: 4 })
       }
       .width('100%')
@@ -443,6 +500,15 @@ export struct PlayerSettingsPanel {
       this.menuRow('视频播放模式', 'playMode', PlayerPrefs.PLAY_MODE_LABELS, '播完后的行为')
       this.menuRow('偏好设置', 'preference',
         ['分享视频', '减推视频', '举报视频', '进小黑屋'], '互动接口待接入')
+      // 画中画四项按规格并入「播放行为」（不再单开一组）：与「我的 - 设置 - 播放器」同一批 key
+      this.appToggleRow('后台画中画', '关闭后不再进入小窗，切到后台也不会继续播放',
+        AppPrefs.KEY_PIP_ENABLED, this.pipEnabled)
+      this.appToggleRow('回到桌面或切换应用自动画中画', '开启后自动开启画中画，否则为手动开启。',
+        AppPrefs.KEY_PIP_AUTO_ENTER, this.pipAutoEnter)
+      this.appToggleRow('进入/退出画中画不自动暂停', '关闭后，进入或退出画中画时视频自动暂停',
+        AppPrefs.KEY_PIP_KEEP_PLAYING, this.pipKeepPlaying)
+      this.appToggleRow('画中画显示弹幕', '开启后，画中画将显示视频弹幕',
+        AppPrefs.KEY_PIP_DANMAKU, this.pipDanmaku)
 
       this.sectionTitle('弹幕设置')
       this.toggleRow('显示弹幕', '关闭后不再拉取与绘制弹幕，只播放画面', 'danmakuOn', this.prefs.danmakuOn)

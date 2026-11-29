@@ -143,8 +143,13 @@ export class LibraryService {
     return cover;
   }
 
-  /** 收藏夹内容（pn 从 1 开始） */
-  static async favMedias(mediaId: number, pn: number): Promise<FavPage> {
+  /**
+   * 收藏夹内容（pn 从 1 开始）。
+   *
+   * keyword 非空时走服务端检索（网页端收藏夹内的搜索就是同一个接口 + keyword），
+   * 只搜标题，命中后同样按 mtime 倒序返回；此时 hasMore 恒为 false（搜索不分页）。
+   */
+  static async favMedias(mediaId: number, pn: number, keyword: string = ''): Promise<FavPage> {
     const page: FavPage = new FavPage();
     if (mediaId <= 0) {
       return page;
@@ -153,7 +158,7 @@ export class LibraryService {
     query['media_id'] = `${mediaId}`;
     query['pn'] = `${Math.max(1, pn)}`;
     query['ps'] = `${LibraryService.PAGE_SIZE}`;
-    query['keyword'] = '';
+    query['keyword'] = keyword.trim();
     query['order'] = 'mtime';
     query['type'] = '0';
     query['tid'] = '0';
@@ -190,7 +195,7 @@ export class LibraryService {
       item.timeTs = J.num(raw, 'fav_time');
       page.items.push(item);
     }
-    page.hasMore = J.bool(data, 'has_more');
+    page.hasMore = keyword.trim().length === 0 && J.bool(data, 'has_more');
     return page;
   }
 

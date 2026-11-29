@@ -14,6 +14,18 @@ const TAG = 'MuLiPlayer';
  */
 export class VideoPlayer {
   private player: media.AVPlayer | undefined = undefined;
+  /**
+   * 音轨播放器（V2.1.5）。
+   *
+   * b 站的高清档走 DASH：视频轨与音轨是两条独立地址，AVPlayer 一次只能挂一个源。
+   * 于是画面交给主播放器，声音交给这条只出声的副播放器，两者按进度对齐 ——
+   * 这是「登录后能看 1080P」的前提（单文件 mp4 分支最高只给到 720P）。
+   */
+  private audioPlayer: media.AVPlayer | undefined = undefined;
+  private audioPrepared: boolean = false;
+  /** 上一次音画对齐的时刻（ms）：对齐太频繁会让声音一顿一顿的 */
+  private audioSyncedAt: number = 0;
+  private pendingAudioUrl: string = '';
   private surfaceId: string = '';
   private prepared: boolean = false;
   /** 正在 prepare 中（onLoad 与兜底轮询可能同时触发 attachSurface，需去重） */
@@ -32,6 +44,12 @@ export class VideoPlayer {
   };
   /** 播放自然结束（单集循环 / 随机连播 / 停止推荐 由页面据此决策） */
   onCompleted: () => void = () => {
+  };
+  /**
+   * 音轨起不来（DASH 音轨 403 / 解码失败）：页面收到后回落到单文件 mp4。
+   * 宁可降到 720P 也要有声音，不能让「高清」变成「静音」。
+   */
+  onAudioFailed: () => void = () => {
   };
   /** 视频真实分辨率（px）：画面容器按这个比例摆，竖屏才不会上下留大片黑边 */
   onVideoSize: (width: number, height: number) => void = () => {
@@ -76,16 +94,27 @@ export class VideoPlayer {
     }
   }
 
-  /** 设置播放源并准备（画布未就绪时先记下，等 attachSurface） */
-  async setSource(url: string): Promise<void> {
+  /** 设置播放源并准备（画布未就绪时先记下，等 attachSurface）。audioUrl 非空时同时挂一条音轨 */
+  async setSource(url: string, audioUrl: string = ''): Promise<void> {
     this.pendingUrl = url;
+    this.pendingAudioUrl = audioUrl;
     if (this.surfaceId.length === 0 || this.preparing) {
       return;
     }
     await this.prepare(url);
   }
 
+  private mediaHeaders(): Record<string, string> {
+    return {
+      'User-Agent': BiliHttp.UA,
+      'Referer': 'https://www.bilibili.com/',
+      'Origin': 'https://www.bilibili.com'
+    };
+  }
+
   private async prepare(url: string): Promise<void> {
+    // 音轨地址要在 release 之前抓住：release 会把音轨播放器清掉（pendingAudioUrl 本身保留）
+    const audioUrl: string = this.pendingAudioUrl;
     await this.release();
     this.preparing = true;
     this.disposed = false;
@@ -140,8 +169,13 @@ export class VideoPlayer {
         player.play().catch((err: BusinessError) => {
           console.warn(`${TAG} autoplay ignored: ${String(err)}`);
         });
+        // 视频轨就绪后再挂音轨：此时已经知道画面是否在播，音轨可以直接对齐进度起播
+        if (audioUrl.length > 0) {
+          this.prepareAudio(audioUrl);
+        }
       } else if (state === 'completed') {
-        // 播完先同步状态，再把决策交给页面（循环 / 连播 / 停止推荐）
+        // 播完先把音轨收住，再把决策交给页面（循环 / 连播 / 停止推荐）
+        this.pauseAudio();
         this.onStateChange(state);
         this.onCompleted();
       } else if (state === 'playing' || state === 'paused' || state === 'stopped') {
@@ -153,6 +187,22 @@ export class VideoPlayer {
         return;
       }
       this.onProgress(Math.max(0, positionMs), Math.max(0, player.duration));
+      // 音画对齐：偏差超过 400ms 才纠正，且每秒最多纠正一次，避免声音反复顿挫
+      const audio: media.AVPlayer | undefined = this.audioPlayer;
+      if (audio !== undefined && this.audioPrepared && audio.state === 'playing') {
+        const now: number = Date.now();
+        if (now - this.audioSyncedAt > 1000) {
+          this.audioSyncedAt = now;
+          const diff: number = Math.abs(audio.currentTime - positionMs);
+          if (diff > 400) {
+            try {
+              audio.seek(Math.max(0, Math.floor(positionMs)));
+            } catch (err) {
+              // 个别机型 seek 中会抛，下次再对齐
+            }
+          }
+        }
+      }
     });
     player.on('durationUpdate', (durationMs: number) => {
       if (generation !== this.generation || this.player !== player) {
@@ -171,12 +221,7 @@ export class VideoPlayer {
     // 设源：先用带 Referer/UA 的 MediaSource，被拒则退回直链（多数 CDN 允许无 Referer 直取）
     let sourced: boolean = false;
     try {
-      const headers: Record<string, string> = {
-        'User-Agent': BiliHttp.UA,
-        'Referer': 'https://www.bilibili.com/',
-        'Origin': 'https://www.bilibili.com'
-      };
-      const source: media.MediaSource = media.createMediaSourceWithUrl(url, headers);
+      const source: media.MediaSource = media.createMediaSourceWithUrl(url, this.mediaHeaders());
       await player.setMediaSource(source);
       sourced = true;
       console.info(`${TAG} media source accepted`);
@@ -185,6 +230,91 @@ export class VideoPlayer {
     }
     if (!sourced) {
       player.url = url;
+    }
+  }
+
+  /**
+   * 挂音轨（DASH 专用）。
+   *
+   * 只出声、不接 surface；起播时机与主播放器对齐：主播放器在播就跟着播，
+   * 否则等 play() 时一起起。任何一步失败都只降级成「无声」，不影响画面。
+   */
+  private async prepareAudio(url: string): Promise<void> {
+    await this.releaseAudio();
+    if (url.length === 0) {
+      return;
+    }
+    let audio: media.AVPlayer;
+    try {
+      audio = await media.createAVPlayer();
+    } catch (err) {
+      console.warn(`${TAG} create audio player failed: ${String(err)}`);
+      return;
+    }
+    this.audioPlayer = audio;
+    this.audioPrepared = false;
+    audio.on('stateChange', (state: media.AVPlayerState) => {
+      if (this.audioPlayer !== audio) {
+        return;
+      }
+      if (state === 'initialized') {
+        audio.prepare().catch((err: BusinessError) => {
+          console.warn(`${TAG} audio prepare failed: ${err.code} ${err.message}`);
+        });
+        return;
+      }
+      if (state === 'prepared') {
+        this.audioPrepared = true;
+        if (this.speed !== 1) {
+          this.applySpeed(audio, this.speed);
+        }
+        // 画面可能已经走到几秒了（音轨建得比画面晚）：先对齐，再决定要不要起播
+        const target: number = this.positionMs;
+        if (target > 300) {
+          try {
+            audio.seek(target);
+          } catch (err) {
+            // 音轨还没真正进入可 seek 状态：交给后面的自动对齐
+          }
+        }
+        if (this.player !== undefined && this.player.state === 'playing') {
+          audio.play().catch(() => {
+          });
+        }
+      }
+    });
+    audio.on('error', (err: BusinessError) => {
+      if (this.audioPlayer !== audio) {
+        return;
+      }
+      console.warn(`${TAG} audio error ${err.code} ${err.message}`);
+      this.onAudioFailed();
+    });
+    try {
+      const source: media.MediaSource = media.createMediaSourceWithUrl(url, this.mediaHeaders());
+      await audio.setMediaSource(source);
+    } catch (err) {
+      try {
+        audio.url = url;
+      } catch (nested) {
+        console.warn(`${TAG} audio source rejected: ${String(nested)}`);
+      }
+    }
+  }
+
+  private async releaseAudio(): Promise<void> {
+    const audio: media.AVPlayer | undefined = this.audioPlayer;
+    this.audioPlayer = undefined;
+    this.audioPrepared = false;
+    if (audio === undefined) {
+      return;
+    }
+    try {
+      audio.off('stateChange');
+      audio.off('error');
+      await audio.release();
+    } catch (err) {
+      console.warn(`${TAG} audio release ignored: ${String(err)}`);
     }
   }
 
@@ -254,6 +384,9 @@ export class VideoPlayer {
     if (this.player !== undefined && this.prepared) {
       this.applySpeed(this.player, speed);
     }
+    if (this.audioPlayer !== undefined && this.audioPrepared) {
+      this.applySpeed(this.audioPlayer, speed);
+    }
   }
 
   getSpeed(): number {
@@ -269,6 +402,25 @@ export class VideoPlayer {
     } catch (err) {
       console.warn(`${TAG} play ignored: ${String(err)}`);
     }
+    this.playAudio();
+  }
+
+  private playAudio(): void {
+    const audio: media.AVPlayer | undefined = this.audioPlayer;
+    if (audio === undefined || !this.audioPrepared) {
+      return;
+    }
+    audio.play().catch(() => {
+    });
+  }
+
+  private pauseAudio(): void {
+    const audio: media.AVPlayer | undefined = this.audioPlayer;
+    if (audio === undefined || !this.audioPrepared) {
+      return;
+    }
+    audio.pause().catch(() => {
+    });
   }
 
   async pause(): Promise<void> {
@@ -280,6 +432,7 @@ export class VideoPlayer {
     } catch (err) {
       console.warn(`${TAG} pause ignored: ${String(err)}`);
     }
+    this.pauseAudio();
   }
 
   async toggle(): Promise<void> {
@@ -319,6 +472,8 @@ export class VideoPlayer {
       if (player.state !== 'playing') {
         await player.play();
       }
+      this.seekAudio(0);
+      this.playAudio();
       console.info(`${TAG} replay end state=${player.state} pos=${player.currentTime}`);
     } catch (err) {
       // 兜底：实在回不去就重建播放源从头放（宁可重新缓冲，也不要停在结尾）
@@ -338,6 +493,19 @@ export class VideoPlayer {
     } catch (err) {
       console.warn(`${TAG} seek ignored: ${String(err)}`);
     }
+    this.seekAudio(positionMs);
+  }
+
+  private seekAudio(positionMs: number): void {
+    const audio: media.AVPlayer | undefined = this.audioPlayer;
+    if (audio === undefined || !this.audioPrepared) {
+      return;
+    }
+    try {
+      audio.seek(Math.max(0, Math.floor(positionMs)));
+    } catch (err) {
+      // seek 失败不影响画面播放
+    }
   }
 
   async release(): Promise<void> {
@@ -346,6 +514,7 @@ export class VideoPlayer {
     this.prepared = false;
     this.preparing = false;
     this.generation++;
+    await this.releaseAudio();
     if (player === undefined) {
       return;
     }
