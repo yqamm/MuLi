@@ -71,6 +71,8 @@ export struct UserPage {
   /** 全局显示 IP 属地（默认开） */
   @StorageLink(AppPrefs.KEY_SHOW_IP) showIpLocation: boolean = true;
   @State space: UserSpace = new UserSpace();
+  /** 关注态的 UI 镜像：@State 类对象内部字段的更新不可靠，单独用布尔量驱动按钮 */
+  @State followedUi: boolean = false;
   @State dynamics: Array<DynamicCard> = [];
   @State archives: Array<VideoCard> = [];
   @State bangumi: Array<SpaceBangumi> = [];
@@ -126,6 +128,7 @@ export struct UserPage {
     try {
       const bundle = await SpaceService.bundle(this.mid);
       this.space = bundle.space;
+      this.followedUi = bundle.space.followed;
       this.dynamics = bundle.dynamics;
       this.onLoaded(this.space.name);
     } catch (err) {
@@ -216,10 +219,22 @@ export struct UserPage {
   coverLayer() {
     Stack({ alignContent: Alignment.TopStart }) {
       if (this.space.cover.length > 0) {
+        // 空间背景原图大多是 1280x200 这种超宽横幅（6:1）。
+        // 只铺 Cover 会把左右两侧裁掉大半（用户反馈的「背景图显示不完全」），
+        // 所以这里用同一张图做两层：底层放大模糊铺满（氛围底色），
+        // 上层 Contain 按原比例完整显示，保证整张横幅都能看到。
         Image(this.space.cover)
           .width('100%')
           .height('100%')
           .objectFit(ImageFit.Cover)
+          .blur(28)
+          .opacity(0.55)
+          .alt($r('app.color.brand_soft'))
+          .draggable(false)
+        Image(this.space.cover)
+          .width('100%')
+          .height('100%')
+          .objectFit(ImageFit.Contain)
           .alt($r('app.color.brand_soft'))
           .draggable(false)
       } else if (this.space.face.length > 0) {
@@ -408,11 +423,13 @@ export struct UserPage {
     this.followBusy = true;
     // 乐观更新，失败回滚
     this.space.followed = next;
+    this.followedUi = next;
     try {
       await SpaceService.setFollow(this.mid, next);
       this.notify(next ? '已关注' : '已取消关注');
     } catch (err) {
       this.space.followed = !next;
+      this.followedUi = !next;
       this.notify(err instanceof Error ? err.message : '关注操作失败');
     } finally {
       this.followBusy = false;
@@ -461,30 +478,6 @@ export struct UserPage {
     }
   }
 
-  @Builder
-  actionButton(icon: Resource, label: string, enabled: boolean, primary: boolean,
-    tap: () => void) {
-    Row({ space: 5 }) {
-      SymbolGlyph(icon)
-        .fontSize(14)
-        .fontColor([this.actionColor(enabled, primary)])
-      Text(label)
-        .fontSize(14)
-        .fontColor(this.actionColor(enabled, primary))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-    }
-    .layoutWeight(1)
-    .height(38)
-    .justifyContent(FlexAlign.Center)
-    .backgroundColor(this.actionBg(enabled, primary))
-    .borderRadius(19)
-    .opacity(enabled ? 1 : 0.45)
-    .onClick(() => {
-      tap();
-    })
-  }
-
   /** 未关注时把「分组」「私信」标灰：底与字都退到三级色 */
   private actionColor(enabled: boolean, primary: boolean): Resource {
     if (!enabled) {
@@ -498,32 +491,6 @@ export struct UserPage {
       return $r('app.color.bg_field');
     }
     return primary ? $r('app.color.brand_primary') : $r('app.color.bg_field');
-  }
-
-  @Builder
-  actionCard() {
-    Row({ space: 8 }) {
-      this.actionButton(this.space.followed ? $r('sys.symbol.checkmark') : $r('sys.symbol.plus'),
-        this.space.followed ? '已关注' : '关注', true, !this.space.followed, () => {
-          this.toggleFollow();
-        })
-
-      this.actionButton($r('sys.symbol.square_grid_2x2'), '分组', this.space.followed, false, () => {
-        this.openTagSheet();
-      })
-
-      this.actionButton($r('sys.symbol.ellipsis_message'), '私信', this.space.followed, false, () => {
-        if (!this.space.followed) {
-          this.notify('关注后才能私信');
-          return;
-        }
-        this.notify('私信：待接入');
-      })
-    }
-    .width('100%')
-    .padding(10)
-    .backgroundColor($r('app.color.bg_card'))
-    .borderRadius(CARD_RADIUS)
   }
 
   // ---------- 内容切换 ----------
@@ -1125,7 +1092,70 @@ export struct UserPage {
         .height(this.coverHeight() - CARD_LIFT + this.profileHeight)
 
         Column({ space: 12 }) {
-          this.actionCard()
+          Row({ space: 8 }) {
+            Row({ space: 5 }) {
+              SymbolGlyph(this.followedUi ? $r('sys.symbol.checkmark') : $r('sys.symbol.plus'))
+                .fontSize(14)
+                .fontColor([this.actionColor(true, !this.followedUi)])
+              Text(this.followedUi ? '已关注' : '关注')
+                .fontSize(14)
+                .fontColor(this.actionColor(true, !this.followedUi))
+                .maxLines(1)
+            }
+            .layoutWeight(1)
+            .height(38)
+            .justifyContent(FlexAlign.Center)
+            .backgroundColor(this.actionBg(true, !this.followedUi))
+            .borderRadius(19)
+            .onClick(() => {
+              this.toggleFollow();
+            })
+
+            Row({ space: 5 }) {
+              SymbolGlyph($r('sys.symbol.square_grid_2x2'))
+                .fontSize(14)
+                .fontColor([this.actionColor(this.followedUi, false)])
+              Text('分组')
+                .fontSize(14)
+                .fontColor(this.actionColor(this.followedUi, false))
+            }
+            .layoutWeight(1)
+            .height(38)
+            .justifyContent(FlexAlign.Center)
+            .backgroundColor(this.actionBg(this.followedUi, false))
+            .borderRadius(19)
+            .opacity(this.followedUi ? 1 : 0.45)
+            .onClick(() => {
+              this.openTagSheet();
+            })
+
+            Row({ space: 5 }) {
+              SymbolGlyph($r('sys.symbol.ellipsis_message'))
+                .fontSize(14)
+                .fontColor([this.actionColor(this.followedUi, false)])
+              Text('私信')
+                .fontSize(14)
+                .fontColor(this.actionColor(this.followedUi, false))
+            }
+            .layoutWeight(1)
+            .height(38)
+            .justifyContent(FlexAlign.Center)
+            .backgroundColor(this.actionBg(this.followedUi, false))
+            .borderRadius(19)
+            .opacity(this.followedUi ? 1 : 0.45)
+            .onClick(() => {
+              if (!this.followedUi) {
+                this.notify('关注后才能私信');
+                return;
+              }
+              this.notify('私信：待接入');
+            })
+          }
+          .width('100%')
+          .padding(10)
+          .backgroundColor($r('app.color.bg_card'))
+          .borderRadius(CARD_RADIUS)
+
           this.tabStrip()
           if (this.activeTab === 0) {
             this.dynamicSection()

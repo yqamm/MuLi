@@ -30,6 +30,15 @@ export struct PlayerSettingsPanel {
   /** 偏好设置里「分享视频」调起系统分享（由播放页注入，面板本身不持有视频信息） */
   onShare: () => void = () => {
   };
+  /** 偏好设置里「减推视频」回调（由播放页注入，写入首页减推记录并刷新） */
+  onReduce: () => void = () => {
+  };
+  /**
+   * 竖屏连播态（V2.1.9）：为 true 时「视频播放模式」行切换成竖屏口径
+   * （单集循环 / 随机连播 / 合集连播 / 合集循环，四项都显示，默认随机连播）；
+   * 横屏与普通播放页保持原样的三种模式。
+   */
+  isPortrait: boolean = false;
   /** 弹幕过滤词输入框是否展开 */
   @State filterEditing: boolean = false;
   @State filterDraft: string = '';
@@ -42,6 +51,9 @@ export struct PlayerSettingsPanel {
   @State filterDanmakuValue: string = '';
   /** 其余下拉行的当前档位：同理，选中后必须有个 @State 变化，右侧文案才会跟着换 */
   @State playModeValue: number = 2;
+  @State portraitPlayModeValue: number = 1;
+  /** 全屏模式锁定图标位置（V2.2.3 补充）：0 左侧 / 1 右侧 */
+  @State lockPosValue: number = 0;
   @State speedValue: number = 2;
   @State danmakuAreaValue: number = 1;
   @State danmakuOpacityValue: number = 1;
@@ -55,11 +67,21 @@ export struct PlayerSettingsPanel {
   @StorageLink(AppPrefs.KEY_PIP_AUTO_ENTER) pipAutoEnter: boolean = false;
   @StorageLink(AppPrefs.KEY_PIP_KEEP_PLAYING) pipKeepPlaying: boolean = true;
   @StorageLink(AppPrefs.KEY_PIP_DANMAKU) pipDanmaku: boolean = false;
+  /** 空降助手总开关（V2.2.1）：与设置页共用 AppStorage key */
+  @StorageLink(AppPrefs.KEY_SB_ENABLED) sbEnabled: boolean = false;
+  /** 视频自动播放（V2.2.3）：横竖屏两份设置共用同一开关 */
+  @StorageLink(AppPrefs.KEY_AUTO_PLAY) autoPlay: boolean = false;
+  /** 移动网络下允许自动播放（V2.2.3 二次补充）：默认关闭 */
+  @StorageLink(AppPrefs.KEY_MOBILE_AUTO_PLAY) mobileAutoPlay: boolean = false;
+  /** 「去配置」回调：由播放页注入，跳转 我的-设置-辅助功能 */
+  onOpenAccessibility: (() => void) | undefined = undefined;
 
   aboutToAppear(): void {
     this.qualityValue = this.prefs.quality;
     this.filterDanmakuValue = this.prefs.filterDanmaku;
     this.playModeValue = this.prefs.playMode;
+    this.portraitPlayModeValue = this.prefs.portraitPlayMode;
+    this.lockPosValue = this.prefs.lockPos;
     this.speedValue = this.prefs.longPressSpeed;
     this.danmakuAreaValue = this.prefs.danmakuArea;
     this.danmakuOpacityValue = this.prefs.danmakuOpacity;
@@ -82,6 +104,13 @@ export struct PlayerSettingsPanel {
         return this.indexOfValue(PlayerPrefs.SPEEDS, this.speedValue);
       case 'playMode':
         return Math.max(0, Math.min(PlayerPrefs.PLAY_MODE_LABELS.length - 1, this.playModeValue));
+      case 'portraitPlayMode': {
+        // 四项 0/1/2/3 都在菜单里，用值表映射下标
+        const index: number = PlayerPrefs.PORTRAIT_PLAY_MODE_VALUES.indexOf(this.portraitPlayModeValue);
+        return index < 0 ? 0 : index;
+      }
+      case 'lockPos':
+        return Math.max(0, Math.min(PlayerPrefs.LOCK_POS_LABELS.length - 1, this.lockPosValue));
       case 'danmakuArea':
         return this.indexOfValue(PlayerPrefs.DANMAKU_RATIOS, this.danmakuAreaValue);
       case 'danmakuOpacity':
@@ -104,6 +133,10 @@ export struct PlayerSettingsPanel {
         return `${PlayerPrefs.SPEEDS[index].toFixed(2)}x`;
       case 'playMode':
         return PlayerPrefs.PLAY_MODE_LABELS[index];
+      case 'portraitPlayMode':
+        return PlayerPrefs.PORTRAIT_PLAY_MODE_LABELS[index];
+      case 'lockPos':
+        return PlayerPrefs.LOCK_POS_LABELS[index];
       case 'danmakuArea':
       case 'danmakuOpacity':
         return PlayerPrefs.RATIO_LABELS[index];
@@ -172,6 +205,16 @@ export struct PlayerSettingsPanel {
         this.playModeValue = index;
         this.commitNumber('playMode', index);
         break;
+      case 'portraitPlayMode':
+        this.prefs.portraitPlayMode = PlayerPrefs.PORTRAIT_PLAY_MODE_VALUES[index];
+        this.portraitPlayModeValue = this.prefs.portraitPlayMode;
+        this.commitNumber('portraitPlayMode', this.prefs.portraitPlayMode);
+        break;
+      case 'lockPos':
+        this.prefs.lockPos = index;
+        this.lockPosValue = index;
+        this.commitNumber('lockPos', index);
+        break;
       case 'danmakuArea':
         this.prefs.danmakuArea = PlayerPrefs.DANMAKU_RATIOS[index];
         this.danmakuAreaValue = this.prefs.danmakuArea;
@@ -195,6 +238,8 @@ export struct PlayerSettingsPanel {
       case 'preference': {
         if (index === 0) {
           this.onShare();
+        } else if (index === 1) {
+          this.onReduce();
         } else {
           const labels: Array<string> = ['分享视频', '减推视频', '举报视频', '进小黑屋'];
           this.toast(`${labels[index]} 功能待接入`);
@@ -487,6 +532,12 @@ export struct PlayerSettingsPanel {
     Column() {
       this.sectionTitle('基础')
       this.qualityRow()
+      this.menuRow('全屏模式锁定位置', 'lockPos', PlayerPrefs.LOCK_POS_LABELS,
+        '全屏播放时锁定图标显示在左侧或右侧')
+      this.appToggleRow('视频自动播放', '开启后，进入视频后自动播放',
+        AppPrefs.KEY_AUTO_PLAY, this.autoPlay)
+      this.appToggleRow('移动网络下允许播放', '开启后移动网络也会自动播放，注意流量使用',
+        AppPrefs.KEY_MOBILE_AUTO_PLAY, this.mobileAutoPlay)
       this.toggleRow('中断继续播放', '被电话 / 切后台等打断后，回到本页自动从原进度接着放',
         'continuePlay', this.prefs.continuePlay)
       this.toggleRow('迷你进度条', '无操作时隐藏播放区界面，只在视频最低边留一条进度条',
@@ -497,7 +548,13 @@ export struct PlayerSettingsPanel {
       this.menuRow('长按默认倍速', 'longPressSpeed',
         PlayerPrefs.SPEEDS.map((speed: number): string => `${speed.toFixed(2)}x`),
         '长按画面任意位置生效，松手恢复')
-      this.menuRow('视频播放模式', 'playMode', PlayerPrefs.PLAY_MODE_LABELS, '播完后的行为')
+      if (this.isPortrait) {
+        // V2.1.9：竖屏连播用独立口径——四项都显示，默认随机连播
+        this.menuRow('视频播放模式', 'portraitPlayMode', PlayerPrefs.PORTRAIT_PLAY_MODE_LABELS,
+          '竖屏连播播完后的行为')
+      } else {
+        this.menuRow('视频播放模式', 'playMode', PlayerPrefs.PLAY_MODE_LABELS, '播完后的行为')
+      }
       this.menuRow('偏好设置', 'preference',
         ['分享视频', '减推视频', '举报视频', '进小黑屋'], '互动接口待接入')
       // 画中画四项按规格并入「播放行为」（不再单开一组）：与「我的 - 设置 - 播放器」同一批 key
@@ -509,6 +566,35 @@ export struct PlayerSettingsPanel {
         AppPrefs.KEY_PIP_KEEP_PLAYING, this.pipKeepPlaying)
       this.appToggleRow('画中画显示弹幕', '开启后，画中画将显示视频弹幕',
         AppPrefs.KEY_PIP_DANMAKU, this.pipDanmaku)
+
+      // 空降助手（V2.2.1）：竖屏专属入口——总开关默认关，开启后出现「去配置」行，
+      // 跳转「我的 - 设置 - 辅助功能 - 空降助手」专项页
+      this.sectionTitle('空降助手')
+      this.appToggleRow('助手总开关', '开启后，播放页提供空降时间点跳转提示',
+        AppPrefs.KEY_SB_ENABLED, this.sbEnabled)
+      if (this.sbEnabled) {
+        Row() {
+          Text('助手配置')
+            .fontSize(14)
+            .fontColor($r('app.color.text_primary'))
+          Blank()
+          Text('去配置')
+            .fontSize(13)
+            .fontColor($r('app.color.brand_primary'))
+          SymbolGlyph($r('sys.symbol.chevron_right'))
+            .fontSize(12)
+            .fontColor([$r('app.color.text_secondary')])
+            .margin({ left: 2 })
+        }
+        .width('100%')
+        .constraintSize({ minHeight: ROW_HEIGHT })
+        .padding({ top: 8, bottom: 8 })
+        .alignItems(VerticalAlign.Center)
+        .border({ width: { bottom: 1 }, color: $r('app.color.divider') })
+        .onClick(() => {
+          this.onOpenAccessibility?.();
+        })
+      }
 
       this.sectionTitle('弹幕设置')
       this.toggleRow('显示弹幕', '关闭后不再拉取与绘制弹幕，只播放画面', 'danmakuOn', this.prefs.danmakuOn)

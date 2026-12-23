@@ -53,4 +53,21 @@ export class PlaybackGuard {
       }
     });
   }
+
+  /**
+   * 当前播放权是否在本页（V2.1.7）。
+   *
+   * 播放页实例可能有多份（竖屏连播、推荐跳转、返回没销毁干净），它们都订阅了
+   * 'muli_app_background'。退到桌面时如果每一份都去「起小窗 / 申请长时任务 / 恢复播放」，
+   * 就会出现：旧页面把小窗顶掉、旧视频的声音被 re-play 出来、长时任务互抢后失败。
+   * 只有持有播放权的那一份才允许响应应用前后台。
+   */
+  static isOwner(id: string): boolean {
+    return id.length > 0 && PlaybackGuard.activeId === id;
+  }
+
+  /** 当前持有播放权的页面 id（诊断用） */
+  static ownerId(): string {
+    return PlaybackGuard.activeId;
+  }
 }

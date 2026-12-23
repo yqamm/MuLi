@@ -48,6 +48,23 @@ export class AppPrefs {
   static readonly KEY_DYN_QUICK_ROWS: string = 'muli_dynQuickRows';
   /** 推荐流是否过滤直播卡（默认关；开启后 goto=live 的卡片不混入首页推荐） */
   static readonly KEY_REC_HIDE_LIVE: string = 'muli_recHideLive';
+  /** 空降助手总开关（默认关；开启后播放页显示空降跳段提示，配置专项进辅助功能页） */
+  static readonly KEY_SB_ENABLED: string = 'muli_sbEnabled';
+  /** 推荐流来源：0 = 手机端接口，1 = Web 端接口（下标对应 REC_FEED_LABELS） */
+  static readonly KEY_REC_FEED: string = 'muli_recFeed';
+
+  /**
+   * 快捷操作三项（V2.1.6），在「我的 - 设置 - 外观 · 通用设置」里。
+   *
+   * 都是「只在特定场景改变交互」的开关，默认值按最不容易误触的那一档：
+   * 长按弹出菜单默认开、简介自动展开默认关（展开会挤走推荐）、简介可复制默认开。
+   */
+  /** 推荐页长按卡片是否弹出快捷菜单（默认开；关闭后长按不响应，只能点右下角「更多」） */
+  static readonly KEY_QUICK_MENU: string = 'muli_quickMenu';
+  /** 进横屏播放区时简介是否自动展开（默认关） */
+  static readonly KEY_BRIEF_AUTO_EXPAND: string = 'muli_briefAutoExpand';
+  /** 简介内容是否可自由选择复制（默认开） */
+  static readonly KEY_BRIEF_COPY: string = 'muli_briefCopy';
 
   /**
    * 画中画四项（V2.1.3）。
@@ -63,6 +80,10 @@ export class AppPrefs {
   static readonly KEY_PIP_KEEP_PLAYING: string = 'muli_pipKeepPlaying';
   /** 画中画里显示弹幕（关闭则小窗只有画面） */
   static readonly KEY_PIP_DANMAKU: string = 'muli_pipDanmaku';
+  /** 视频自动播放（V2.2.3）：关闭时进入视频后停在首帧，等用户手动点播放 */
+  static readonly KEY_AUTO_PLAY: string = 'muli_autoPlay';
+  /** 移动网络下允许自动播放（V2.2.3 二次补充）：默认关闭，开启后移动网络也会自动播放 */
+  static readonly KEY_MOBILE_AUTO_PLAY: string = 'muli_mobileAutoPlay';
 
   /** 默认启动页候选：与底部栏版块一一对应，番剧暂未建版块 */
   static readonly START_TAB_LABELS: Array<string> = ['首页', '动态', '番剧', '热门', '直播'];
@@ -89,6 +110,9 @@ export class AppPrefs {
    */
   static readonly DYN_QUICK_FETCH_LIMIT: number = 40;
 
+  /** 推荐流来源候选（下标即存储值） */
+  static readonly REC_FEED_LABELS: Array<string> = ['手机端', 'Web端'];
+
   /** 启动时把磁盘设置灌进 AppStorage（默认值先写，磁盘值覆盖） */
   static async load(context: common.UIAbilityContext): Promise<void> {
     AppPrefs.publishDefaults();
@@ -112,10 +136,18 @@ export class AppPrefs {
       AppStorage.setOrCreate(AppPrefs.KEY_SHOW_IP, store.getSync('show_ip_location', true) as boolean);
       AppStorage.setOrCreate(AppPrefs.KEY_DYN_QUICK_ROWS, store.getSync('dyn_quick_rows', 0) as number);
       AppStorage.setOrCreate(AppPrefs.KEY_REC_HIDE_LIVE, store.getSync('rec_hide_live', false) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_QUICK_MENU, store.getSync('quick_menu', true) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_BRIEF_AUTO_EXPAND,
+        store.getSync('brief_auto_expand', false) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_BRIEF_COPY, store.getSync('brief_copy', true) as boolean);
       AppStorage.setOrCreate(AppPrefs.KEY_PIP_ENABLED, store.getSync('pip_enabled', true) as boolean);
       AppStorage.setOrCreate(AppPrefs.KEY_PIP_AUTO_ENTER, store.getSync('pip_auto_enter', false) as boolean);
       AppStorage.setOrCreate(AppPrefs.KEY_PIP_KEEP_PLAYING, store.getSync('pip_keep_playing', true) as boolean);
       AppStorage.setOrCreate(AppPrefs.KEY_PIP_DANMAKU, store.getSync('pip_danmaku', false) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_SB_ENABLED, store.getSync('sb_enabled', false) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_REC_FEED, store.getSync('rec_feed', 0) as number);
+      AppStorage.setOrCreate(AppPrefs.KEY_AUTO_PLAY, store.getSync('auto_play', false) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_MOBILE_AUTO_PLAY, store.getSync('mobile_auto_play', false) as boolean);
     } catch (err) {
       console.warn(`MuLiAppPrefs load failed: ${String(err)}`);
     }
@@ -141,10 +173,17 @@ export class AppPrefs {
     AppStorage.setOrCreate(AppPrefs.KEY_SHOW_IP, true);
     AppStorage.setOrCreate(AppPrefs.KEY_DYN_QUICK_ROWS, 0);
     AppStorage.setOrCreate(AppPrefs.KEY_REC_HIDE_LIVE, false);
+    AppStorage.setOrCreate(AppPrefs.KEY_QUICK_MENU, true);
+    AppStorage.setOrCreate(AppPrefs.KEY_BRIEF_AUTO_EXPAND, false);
+    AppStorage.setOrCreate(AppPrefs.KEY_BRIEF_COPY, true);
     AppStorage.setOrCreate(AppPrefs.KEY_PIP_ENABLED, true);
     AppStorage.setOrCreate(AppPrefs.KEY_PIP_AUTO_ENTER, false);
     AppStorage.setOrCreate(AppPrefs.KEY_PIP_KEEP_PLAYING, true);
     AppStorage.setOrCreate(AppPrefs.KEY_PIP_DANMAKU, false);
+    AppStorage.setOrCreate(AppPrefs.KEY_SB_ENABLED, false);
+    AppStorage.setOrCreate(AppPrefs.KEY_REC_FEED, 0);
+    AppStorage.setOrCreate(AppPrefs.KEY_AUTO_PLAY, false);
+    AppStorage.setOrCreate(AppPrefs.KEY_MOBILE_AUTO_PLAY, false);
   }
 
   static async save(context: common.UIAbilityContext, key: string, value: number | boolean | string): Promise<void> {
@@ -194,6 +233,12 @@ export class AppPrefs {
         return 'dyn_quick_rows';
       case AppPrefs.KEY_REC_HIDE_LIVE:
         return 'rec_hide_live';
+      case AppPrefs.KEY_QUICK_MENU:
+        return 'quick_menu';
+      case AppPrefs.KEY_BRIEF_AUTO_EXPAND:
+        return 'brief_auto_expand';
+      case AppPrefs.KEY_BRIEF_COPY:
+        return 'brief_copy';
       case AppPrefs.KEY_PIP_ENABLED:
         return 'pip_enabled';
       case AppPrefs.KEY_PIP_AUTO_ENTER:
@@ -202,6 +247,14 @@ export class AppPrefs {
         return 'pip_keep_playing';
       case AppPrefs.KEY_PIP_DANMAKU:
         return 'pip_danmaku';
+      case AppPrefs.KEY_SB_ENABLED:
+        return 'sb_enabled';
+      case AppPrefs.KEY_REC_FEED:
+        return 'rec_feed';
+      case AppPrefs.KEY_AUTO_PLAY:
+        return 'auto_play';
+      case AppPrefs.KEY_MOBILE_AUTO_PLAY:
+        return 'mobile_auto_play';
       default:
         return key;
     }
@@ -273,6 +326,14 @@ export class AppPrefs {
       return AppPrefs.DYN_QUICK_ROW_LABELS[0];
     }
     return AppPrefs.DYN_QUICK_ROW_LABELS[index];
+  }
+
+  /** 推荐流来源标签：0 = 手机端，1 = Web端（越界按手机端） */
+  static recFeedLabel(index: number): string {
+    if (index < 0 || index >= AppPrefs.REC_FEED_LABELS.length) {
+      return AppPrefs.REC_FEED_LABELS[0];
+    }
+    return AppPrefs.REC_FEED_LABELS[index];
   }
 
   /**

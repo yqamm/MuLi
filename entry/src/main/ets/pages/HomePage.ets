@@ -67,12 +67,21 @@ export struct HomePage {
   @StorageLink('muli_recSaveOnRefresh') recSave: boolean = true;
   /** 下拉刷新数目下标：0 = 10 条，1 = 20 条 */
   @StorageLink('muli_recRefreshCount') @Watch('onFeedPrefChanged') recCountIndex: number = 0;
+  /** 推荐流来源 tick（V2.2.1）：设置里切手机端/Web端后广播，回到首页整页重拉 */
+  @StorageLink('muli_recFeedTick') @Watch('onFeedPrefChanged') recFeedTick: number = 0;
   /** 竖屏化视频是否混排展示（默认关） */
   @StorageLink('muli_showVertical') @Watch('onFeedPrefChanged') showVertical: boolean = false;
   /** 推荐流是否过滤直播卡（默认关，V2.1.4） */
   @StorageLink(AppPrefs.KEY_REC_HIDE_LIVE) @Watch('onFeedPrefChanged') hideLiveCard: boolean = false;
   /** 点击顶部分区 List 是否全量刷新（默认关，实验性） */
   @StorageLink('muli_listTapRefresh') listTapRefresh: boolean = false;
+  /**
+   * 长按 / 点「更多」浮层（V2.1.6，设置-快捷操作，默认开）。
+   *
+   * 关掉后：长按不再弹菜单（只剩点按进播放页），浮层正开着的要立刻收掉 ——
+   * 否则用户关掉开关、回到首页，那个浮层还挂在 Index 根 Stack 上。
+   */
+  @StorageLink(AppPrefs.KEY_QUICK_MENU) @Watch('onQuickMenuChanged') quickMenu: boolean = true;
   @State channels: Array<Channel> = ChannelRegistry.selected(ChannelRegistry.defaultKeys());
   /** 当前通道 key（不用下标，分区集变化时下标会错位） */
   @State channelKey: string = CHANNEL_RECOMMEND;
@@ -129,6 +138,13 @@ export struct HomePage {
   /** 分区选择变化：重建通道列表，并把当前通道收敛到仍然存在的项 */
   private onPartitionsChanged(): void {
     this.refreshChannels();
+  }
+
+  /** 「推荐页长按悬浮弹窗」开关关掉时，正开着的浮层要立刻收掉（V2.1.6） */
+  private onQuickMenuChanged(): void {
+    if (!this.quickMenu) {
+      this.closeMenuSilently();
+    }
   }
 
   /** 推荐流相关设置变化（条数 / 竖屏混排）：立刻按新设置重拉第一页 */
@@ -942,9 +958,15 @@ export struct HomePage {
           this.openVideo(item);
         },
         onMoreTap: (item: VideoCard) => {
+          if (!this.quickMenu) {
+            return;
+          }
           this.openMenu(item);
         },
         onCardLongPress: (item: VideoCard) => {
+          if (!this.quickMenu) {
+            return;
+          }
           this.openMenu(item);
         }
       })

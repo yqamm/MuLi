@@ -1,37 +1,51 @@
-import { HdsNavDestination } from '@kit.UIDesignKit';
-import { display, window, KeyboardAvoidMode, uiMaterial, FrameNode } from '@kit.ArkUI';
+import { display, window, KeyboardAvoidMode, uiMaterial, FrameNode, LengthMetricsUnit } from '@kit.ArkUI';
+import { connection } from '@kit.NetworkKit';
 import { audio } from '@kit.AudioKit';
 import { systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
-import { pasteboard, BusinessError } from '@kit.BasicServicesKit';
-import { common, wantAgent, Want, WantAgent } from '@kit.AbilityKit';
-import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
+import { pasteboard, BusinessError, power } from '@kit.BasicServicesKit';
+import { common } from '@kit.AbilityKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { BOTTOM_PAD_PHONE, PAGE_PADDING } from '../common/DesignSpec';
-import { durationText, plainCount, pubTimeText, shortCount } from '../common/Format';
-import { AuthorStat, FavFolder, UserOpenParam, VideoCard, VideoDetail, VideoOpenParam, emptyVideoCard } from '../model/BiliModels';
+import { durationText, plainCount, shortCount } from '../common/Format';
+import { AuthorStat, FavFolder, SeasonEpisode, UserOpenParam, UserProfile, VideoCard, VideoDetail, VideoOpenParam, emptyVideoCard } from '../model/BiliModels';
 import { PlaySource, VideoService } from '../services/VideoService';
 import { VideoPlayer } from '../services/VideoPlayer';
 import { RecommendService } from '../services/RecommendService';
+import { RecommendProfile } from '../services/RecommendProfile';
 import { PlayerPrefs } from '../services/PlayerPrefs';
-import { CommentEmote, CommentFeed, CommentService, SubReplyFeed, VideoComment } from '../services/CommentService';
+import { SponsorBlockService, SponsorSegment, SponsorCategory } from '../services/SponsorBlockService';
+import {
+  CommentEmote, CommentFeed, CommentPicture, CommentService, SubReplyFeed, VideoComment
+} from '../services/CommentService';
 import { DanmakuItem, DanmakuService } from '../services/DanmakuService';
+import { CommentImageService, COMMENT_PICTURE_MAX } from '../services/CommentImageService';
+import { CommentImageViewer } from '../components/CommentImageViewer';
 import { InteractiveService, VideoRelation } from '../services/InteractiveService';
 import { HiddenCommentStore } from '../services/HiddenCommentStore';
 import { LibraryService } from '../services/LibraryService';
 import { HistoryStore } from '../services/HistoryStore';
 import { BiliCookie } from '../services/BiliHttp';
+import { AuthService } from '../services/AuthService';
+import { SearchBatch, SearchService, SearchUser } from '../services/SearchService';
+import { SpaceService } from '../services/SpaceService';
 import { PlaybackSession, PlaybackSnapshot } from '../services/PlaybackSession';
 import { PlaybackGuard } from '../services/PlaybackGuard';
 import { PiPRegistry } from '../services/PiPRegistry';
+import { PiPHost } from '../services/PiPHost';
+import { BackgroundPlaybackTask } from '../services/BackgroundPlaybackTask';
 import { ListFooter, StateView } from '../components/StateView';
 import { LevelBadge } from '../components/LevelBadge';
 import { PlayerSettingsPanel } from '../components/PlayerSettingsPanel';
+import { VideoStats } from '../components/VideoStats';
 import { AppPrefs } from '../services/AppPrefs';
 import { NAV_ID, pushParamPage } from '../common/AppNav';
+import { WebLinkParam } from './WebLinkPage';
 import { PiPWindow } from '@kit.ArkUI';
 
 const PLAYER_BAR_HEIGHT: number = 44;
-const PLAYER_CTRL_HEIGHT: number = 46;
+/** 本次进入软件后是否已经提示过移动网络播放流量提示（V2.2.3 二次补充） */
+let mobileFirstTipShown: boolean = false;const PLAYER_CTRL_HEIGHT: number = 46;
 /** 工具行高度（紧接画布，配色与画布一致） */
 const ACTION_BAR_HEIGHT: number = 50;
 /** 控制条无操作后自动隐藏的时长 */
@@ -53,12 +67,25 @@ const COMPOSER_INPUT_ID: string = 'muli_composer_input';
 const PAGE_ROOT_ID: string = 'muli_video_page_root';
 /** 僵死页面自检间隔（毫秒） */
 const ZOMBIE_CHECK_MS: number = 3000;
+/**
+ * 退到后台后等小窗起来的宽限（毫秒）。
+ *
+ * 2.1.9 之前是 2400ms：自动拉起小窗在慢一点的机器上要 3~4 秒（系统要建窗、复制画布），
+ * 宽限一到就把播放器 pause 了，等小窗真的出来时里面只有冻住的一帧 ——
+ * 用户报的「开画中画退桌面，小窗卡死」就是这么来的。宽限放到 6 秒，并且只在
+ * 「小窗确实没起来」时才动手。
+ */
+const PIP_WAIT_MS: number = 6000;
 /** 收藏面板里夹封面色块的高度（vp）：两列宽度约 165，16:9 左右最耐看 */
 const FOLDER_COVER_H: number = 84;
-/** 系统半模态承载的三个面板：收藏夹选择 / 播放设置 / 评论长按操作 */
+/** 系统半模态承载的面板：收藏夹选择 / 播放设置 / 评论长按操作 / 视频合集选集 */
 const SHEET_FAV: string = 'fav';
 const SHEET_SETTINGS: string = 'settings';
 const SHEET_COMMENT: string = 'comment';
+const SHEET_COIN: string = 'coin';
+/** V2.1.9：自由复制评论面板——正文可选中，用户自己决定复制哪一段 */
+const SHEET_COPY_COMMENT: string = 'copyComment';
+const SHEET_SEASON: string = 'season';
 /**
  * 画中画内容的长边（px）：V2.1.3 起按视频**真实分辨率**的长宽比定窗口，
  * 横屏视频就是横的长方形，不再被系统按 9:16 竖窗塞进去留上下黑边。
@@ -93,6 +120,13 @@ const PORTRAIT_BOTTOM_RESERVE: number = 224;
 /** 竖屏连播：滑出 / 滑入动画时长 */
 const PORTRAIT_SLIDE_OUT_MS: number = 200;
 const PORTRAIT_SLIDE_IN_MS: number = 240;
+/**
+ * 竖屏「前进历史」的有效期（ms，V2.2.2 补充）。
+ *
+ * 下滑回到上一条后，若在 5 秒内再次上滑：应回到刚才那条（前进历史）；
+ * 停留超过 5 秒再上滑，就当作「看够了」，作废前进历史、换一条新的。
+ */
+const PORTRAIT_FORWARD_TTL_MS: number = 5000;
 /** 弹幕画布重绘间隔（ms）：约 30fps，足够跟手，也不会把主线程画满 */
 const DANMAKU_FRAME_MS: number = 33;
 /** 弹幕横穿一屏的基准时长（ms，1.0x 速度）；乘速度倍率后变快变慢 */
@@ -101,6 +135,18 @@ const DANMAKU_TRAVEL_MS: number = 9000;
 const DANMAKU_FIXED_MS: number = 4200;
 /** 同屏最多渲染多少条，超出直接丢弃（弹幕海也不至于把帧率拖垮） */
 const DANMAKU_MAX_ACTIVE: number = 90;
+/**
+ * 弹幕渲染上限放宽（V2.2.3 补充）：原来的 90 条上限叠加保守的轨道占用时间，
+ * 在官方弹幕密集的片段上会明显少显示一大截。密度由轨道数自然约束，这里只留一个
+ * 防失控的硬上限；画布是逐帧重绘，几百条文本填充仍远低于 30fps 的预算。
+ */
+const DANMAKU_MAX_ACTIVE_CEILING: number = 360;
+/** 轨道全占时允许提前复用的时间窗（ms，V2.2.3 补充）：只差这一小段就直接叠上去 */
+const DANMAKU_REUSE_WINDOW_MS: number = 260;
+/** 一键三连长按绕圈时长（ms，V2.2.3 补充）：长按后圈走满才触发，中途松手取消 */
+const TRIPLE_HOLD_MS: number = 900;
+/** 一键三连绕圈刷新间隔（ms） */
+const TRIPLE_TICK_MS: number = 30;
 /** 弹幕输入框 id：打开浮层后按 id 申请焦点 */
 const DANMAKU_INPUT_ID: string = 'muli_danmaku_input';
 /**
@@ -114,16 +160,18 @@ const VERTICAL_MAX_STAGE_RATIO: number = 0.80;
 /** 拉伸到该比例（含）即松手进入竖屏模式 */
 const VERTICAL_ENTER_RATIO: number = 0.76;
 
-/** 评论正文的富文本片段：url 非空 = 表情图片，mention = 命中 @某人（上品牌色） */
+/** 评论正文的富文本片段：url 非空 = 表情图片，mention = 命中 @某人（上品牌色），link 非空 = 超链接 */
 class CommentSegment {
   text: string = '';
   url: string = '';
   mention: boolean = false;
+  link: string = '';
 
-  constructor(text: string, url: string, mention: boolean = false) {
+  constructor(text: string, url: string, mention: boolean = false, link: string = '') {
     this.text = text;
     this.url = url;
     this.mention = mention;
+    this.link = link;
   }
 }
 
@@ -160,6 +208,8 @@ class PortraitPrefetch {
   detail: VideoDetail = new VideoDetail();
   /** 预取到的播放源（V2.1.5 起带音轨：DASH 视频轨 + 独立音轨） */
   source: PlaySource = new PlaySource();
+  /** V2.1.9：预取来源——'random' 信息流随机下一条 / 'season' 合集下一集 */
+  kind: string = 'random';
 
   constructor(param: VideoOpenParam, detail: VideoDetail, source: PlaySource) {
     this.param = param;
@@ -230,6 +280,23 @@ class DanmakuLayout {
 }
 
 /**
+ * 评论输入卡里正在编辑的一张配图（V2.1.8）。
+ *
+ * 相册选完先本地预览（uri），同时上传；上传成功回填 url / 宽高，
+ * 发送时只把已上传的图带进 pictures —— 本地文件不复制、不落缓存目录。
+ */
+class ComposerPicture {
+  /** 相册临时 uri：仅用于上传前的本地预览 */
+  uri: string = '';
+  /** 上传后的网络地址；空串表示还没传完 */
+  url: string = '';
+  width: number = 0;
+  height: number = 0;
+  uploading: boolean = false;
+  failed: boolean = false;
+}
+
+/**
  * 视频二级播放页（V2.0.3），路由 name = 'video'。
  *
  * 结构要点：
@@ -248,9 +315,22 @@ export struct VideoPage {
   @State errorText: string = '';
   @State playError: string = '';
   @State playing: boolean = false;
+  /** 作者关注态：以 relation 接口为准，进出播放页 / 从 UP 主页返回都重新核对 */
+  @State authorFollowed: boolean = false;
+  private authorFollowBusy: boolean = false;
   @State started: boolean = false;
+  /** V2.2.2 补充：画面正在等数据（起播等首帧 / 播放中缓冲 / 停帧自救），用于显示加载转圈 */
+  @State videoBuffering: boolean = false;
   @State positionMs: number = 0;
   @State durationMs: number = 0;
+  /**
+   * 精确进度（毫秒，不驱动 UI）。
+   * positionMs 只在「显示的秒数变了」时更新，免得每秒重建整页；
+   * 需要毫秒精度的逻辑（快进快退基准、写观看记录、播控中心快照）都读这个。
+   */
+  private positionRawMs: number = 0;
+  /** 上一次刷新 positionMs 时显示的秒数 */
+  private lastShownSec: number = -1;
   @State fullscreen: boolean = false;
   @State canvasHeight: number = 211;
   /** 竖屏连播模式：视频铺满整屏 + 右侧竖排互动 + 底部浮层（参考 B 站竖屏沉浸） */
@@ -284,9 +364,11 @@ export struct VideoPage {
   @State infoTabIndex: number = 0;
   /** 简介是否展开（参考图标题右侧箭头） */
   @State briefExpanded: boolean = false;
-  /** 评论：按时间 / 按热度（2 = 时间，3 = 热度） */
-  @State commentSort: number = CommentService.MODE_TIME;
+  /** 评论：按时间 / 按热度（2 = 时间，3 = 热度；V2.1.7 默认热度） */
+  @State commentSort: number = CommentService.MODE_HOT;
   @State comments: Array<VideoComment> = [];
+  /** UP 主置顶评论：固定排在列表最前，不随排序切换而变化 */
+  @State commentPinned: Array<VideoComment> = [];
   @State commentsLoading: boolean = false;
   @State commentsError: string = '';
   @State commentTotal: number = 0;
@@ -300,6 +382,14 @@ export struct VideoPage {
   @State focusedRpid: string = '';
   /** 当前楼中楼已加载的子回复 */
   @State subComments: Array<VideoComment> = [];
+  /**
+   * 点赞后自增，用来强制评论行重建。
+   *
+   * 楼中楼是挂在带参 @Builder 里画的，@Builder 传参不会登记依赖，
+   * 只改 subComments 时那一层根本不会重新 build，看着就是「子回复点了赞没反应」。
+   * 让每条评论的 key 带上这个计数，点赞后整行重建，父子两层都会刷新。
+   */
+  @State commentLikeTick: number = 0;
   @State subLoading: boolean = false;
   @State subEnd: boolean = true;
   @State subTotal: number = 0;
@@ -317,17 +407,42 @@ export struct VideoPage {
   @State bottomInset: number = 0;
   /** 状态栏高度（vp）：本页铺满全屏（画布压到状态栏下面），顶部控件要自己让开 */
   @State topInset: number = 0;
-  /** 输入卡下方的工具面板：'' = 收起，'emoji' = 表情，'mention' = @ */
+  /** 输入卡下方的工具面板：'' = 收起，'emoji' = 表情 */
   @State composerPanel: string = '';
   /** 表情面板数据（`[doge]` → 图片），首次打开表情面板时拉一次 */
   @State composerEmotes: Array<CommentEmote> = [];
   @State composerEmotesLoading: boolean = false;
-  /** TextArea 当前选区，插入表情 / @ 时按光标位置拼接 */
+  /** 编辑器当前选区，插入表情 / @ 时按光标位置拼接 */
   @State selStart: number = -1;
   @State selEnd: number = -1;
+  /** V2.1.9 @功能：主输入框输入 @ 后，输入框上方弹出用户搜索框 */
+  @State mentionSearchVisible: boolean = false;
+  @State mentionKeyword: string = '';
+  @State mentionUsers: Array<SearchUser> = [];
+  @State mentionLoading: boolean = false;
+  /** 富文本编辑器控制器：@用户名用 StyledString 标红 */
+  private composerController: RichEditorStyledStringController = new RichEditorStyledStringController();
+  private mentionSearchController: TextInputController = new TextInputController();
+  private mentionTick: number = 0;
+  /** 评论配图（V2.1.8）：相册选的本地图 + 上传后的网络地址 */
+  @State composerPics: Array<ComposerPicture> = [];
+  /** 评论配图全屏预览：图片列表 / 起始下标 / 是否显示 */
+  @State viewerVisible: boolean = false;
+  @State viewerImages: Array<CommentPicture> = [];
+  @State viewerIndex: number = 0;
+  /** 消息定位到楼中楼时高亮的子回复 rpid（顶层评论高亮由 focusedRpid 负责） */
+  @State focusedSubRpid: string = '';
   /** 播放页下方推荐列表 */
   @State recommendList: Array<VideoCard> = [];
   @State recommendLoading: boolean = false;
+  /** 空降助手总开关（V2.2.1）：关闭时整条链路不拉片段、不跳段 */
+  @StorageLink(AppPrefs.KEY_SB_ENABLED) @Watch('onSbPrefChanged') sbEnabled: boolean = false;
+  /** 空降分类配置 tick（V2.2.1）：设置里改分类后广播，播放页重拉并重置跳过记录 */
+  @StorageLink('muli_sbTick') @Watch('onSbPrefChanged') sbTick: number = 0;
+  /** 当前视频的空降片段（按 startMs 升序，仅含启用分类） */
+  @State sponsorSegments: Array<SponsorSegment> = [];
+  /** 已自动跳过的片段 uuid：每个片段只跳一次，用户拖回不再强行拽走 */
+  private sbSkipped: Set<string> = new Set<string>();
   /** 玩家偏好（设置面板通过 $prefs 双向绑定） */
   @State prefs: PlayerPrefs = new PlayerPrefs();
   /** 手势 HUD 文案 */
@@ -350,8 +465,30 @@ export struct VideoPage {
    */
   @StorageLink(AppPrefs.KEY_PIP_ENABLED) @Watch('onPipPrefsChanged') pipEnabled: boolean = true;
   @StorageLink(AppPrefs.KEY_PIP_AUTO_ENTER) @Watch('onPipPrefsChanged') pipAutoEnter: boolean = false;
-  @StorageLink(AppPrefs.KEY_PIP_KEEP_PLAYING) pipKeepPlaying: boolean = true;
-  @StorageLink(AppPrefs.KEY_PIP_DANMAKU) pipDanmaku: boolean = false;
+  @StorageLink(AppPrefs.KEY_PIP_KEEP_PLAYING) @Watch('onPipPrefsChanged') pipKeepPlaying: boolean = true;
+  @StorageLink(AppPrefs.KEY_PIP_DANMAKU) @Watch('onPipPrefsChanged') pipDanmaku: boolean = false;
+  /**
+   * 快捷操作（V2.1.6）：简介默认展开 / 简介可复制。
+   *
+   * 两项都在「我的 - 设置 - 外观 · 通用设置 - 快捷操作」里，用 @StorageLink 订阅，
+   * 设置页一改、回到播放页立刻按新值渲染，不需要重启或重进。
+   */
+  @StorageLink(AppPrefs.KEY_BRIEF_AUTO_EXPAND) briefAutoExpand: boolean = false;
+  @StorageLink(AppPrefs.KEY_BRIEF_COPY) briefCopy: boolean = true;
+  /** 视频自动播放（V2.2.3，我的 - 设置 - 播放设置）：关闭时进视频停在封面等用户手动点播放 */
+  @StorageLink(AppPrefs.KEY_AUTO_PLAY) @Watch('onAutoPlayPrefChanged') autoPlay: boolean = false;
+  /** 移动网络下允许播放（V2.2.3 二次补充）：默认关闭 */
+  @StorageLink(AppPrefs.KEY_MOBILE_AUTO_PLAY) @Watch('onAutoPlayPrefChanged') mobileAutoPlay: boolean = false;
+  /** 当前网络下是否允许自动播放：WiFi 走「视频自动播放」，移动网络还需「移动网络下允许播放」 */
+  @State autoAllowed: boolean = false;
+  /**
+   * 手动起播等待态（V2.2.3）：已 prepared 但用户还没点过播放。此时播放器不会出首帧，
+   * videoBuffering 会一直为 true —— 用它把「等用户点播放」和「真的在缓冲」区分开，
+   * 否则开头会一直转圈、封面又因为 started 被藏掉，变成黑屏。
+   */
+  @State manualPending: boolean = false;
+  /** 稿件标签（V2.1.6）：单独接口拉取，失败留空、不显示标签行 */
+  @State tagList: Array<string> = [];
   /** 本地点赞态：relation 接口返回，未登录恒 false */
   @State liked: boolean = false;
   /** 点赞文案（直接存展示值，避免「方法里算出来的字符串」不触发界面刷新） */
@@ -362,6 +499,66 @@ export struct VideoPage {
   private likeBusy: boolean = false;
   /** 本条视频是否已收藏（relation 的 favorite 字段） */
   @State favored: boolean = false;
+  /** 本条视频是否已投币（V2.2.1：relation 的 coin 字段，投过就不再亮币按钮的「可投」态） */
+  @State coined: boolean = false;
+  /** 投币面板：已投枚数（0/1/2，决定 1 币按钮是否可点） */
+  @State coinGiven: number = 0;
+  /** 投币面板勾选「同时点赞」 */
+  @State coinWithLike: boolean = false;
+  /** 投币请求进行中 */
+  private coinBusy: boolean = false;
+  /**
+   * 长按点赞开始绕圈（V2.2.3 补充）：圈走满 TRIPLE_HOLD_MS 才真正触发三连，
+   * 中途松手（onTouch Up / Cancel）取消；触发后那一次 onClick 要吞掉，避免又切换点赞。
+   */
+  private startTripleHold(): void {
+    if (this.tripleBusy || this.likeBusy || this.tripleHoldTimer !== -1) {
+      return;
+    }
+    this.tripleHoldActive = true;
+    this.tripleHoldPct = 0;
+    this.tripleHoldFired = false;
+    const startAt: number = Date.now();
+    this.tripleHoldTimer = setInterval(() => {
+      const pct: number = Math.min(100, Math.round((Date.now() - startAt) * 100 / TRIPLE_HOLD_MS));
+      this.tripleHoldPct = pct;
+      if (pct >= 100) {
+        this.tripleHoldActive = false;
+        this.tripleHoldPct = 0;
+        this.tripleHoldFired = true;
+        this.suppressLikeClick = true;
+        if (this.tripleHoldTimer !== -1) {
+          clearInterval(this.tripleHoldTimer);
+          this.tripleHoldTimer = -1;
+        }
+        this.tripleAction();
+      }
+    }, TRIPLE_TICK_MS);
+  }
+
+  /** 松手 / 取消长按：未走满就清掉绕圈；已触发则保留 suppressLikeClick 等 onClick 吞掉 */
+  private cancelTripleHold(): void {
+    if (this.tripleHoldTimer !== -1) {
+      clearInterval(this.tripleHoldTimer);
+      this.tripleHoldTimer = -1;
+    }
+    if (!this.tripleHoldFired) {
+      this.tripleHoldActive = false;
+      this.tripleHoldPct = 0;
+    }
+  }
+
+  /** 一键三连进行中（长按点赞触发，三项一起提交） */
+  private tripleBusy: boolean = false;
+  /** 一键三连长按绕圈进行中（V2.2.3 补充）：圈满才真正触发三连 */
+  @State tripleHoldActive: boolean = false;
+  @State tripleHoldPct: number = 0;
+  private tripleHoldTimer: number = -1;
+  private tripleHoldFired: boolean = false;
+  /** 全屏锁定（V2.2.3 补充）：锁定后视频区手势与手动控制全部失效，只留锁定图标可点 */
+  @State playerLocked: boolean = false;
+  /** 长按三连触发后吞掉随后那一次点赞 click（V2.2.3 补充） */
+  private suppressLikeClick: boolean = false;
   /**
    * 底部弹层统一走系统半模态（bindSheet）。
    *
@@ -392,6 +589,8 @@ export struct VideoPage {
    * 所以进画中画时应用会切到后台——后台暂停逻辑要放行，否则小窗里会立刻停住。
    */
   private pipController: PiPWindow.PiPController | undefined = undefined;
+  /** 当前控制器绑定的画布 surfaceId：只有它没变时才能复用控制器，否则画面会冻在旧表面上 */
+  private pipSurfaceId: string = '';
   private pipStarting: boolean = false;
   private pipActive: boolean = false;
   /** 小窗归属身份（PiPRegistry 用）：多份播放页实例同时存在时，只允许最新的一份持有小窗 */
@@ -407,7 +606,6 @@ export struct VideoPage {
    * 申请音频播放长时任务后进程继续跑，画面与声音才连续。
    */
   private backgroundRunning: boolean = false;
-  private backgroundAgent: WantAgent | undefined = undefined;
   /**
    * 小窗被关掉（还原 / 拖进垃圾桶）后先别急着自动再进：
    * 否则「返回 → 进小窗 → 关小窗 → 返回」会一直循环，退不出播放页。
@@ -426,8 +624,16 @@ export struct VideoPage {
    * 否则「退到桌面自动进画中画」永远起不来（V2.1.3 回归修复）。
    */
   private pushedChild: boolean = false;
+  /** 压栈时希望视频转小窗继续播（V2.1.7：从播放页进 UP 主页，视频浮在主页上方） */
+  private pushWantsPiP: boolean = false;
+  /** 本页正在被用户退掉（返回 / 手势返回）：onHidden 会先到，得立刻停，不能当成退到后台 */
+  private leavingPage: boolean = false;
   /** 应用是否已退到后台（EntryAbility.onBackground 广播），用来复核 onHidden 的性质 */
   private appInBackground: boolean = false;
+  /** 本页最后一次被隐藏的时刻（V2.1.7）：区分「刚退到桌面」和「早就被盖住的旧页面」 */
+  private hiddenAtMs: number = 0;
+  /** 退后台看门狗已经延期的次数（V2.1.7）：小窗起得慢时多给一个周期，不要提前暂停 */
+  private hiddenWatchdogStrikes: number = 0;
   /** 兜底定时器：退后台后小窗迟迟没起来，别让声音留在后台空响 */
   private hiddenWatchdog: number = -1;
   /** 系统上报的真实画面宽高（px）：画中画窗口与播控中心都按这个比例算，别再拿 @State 里的派生比例反推 */
@@ -477,6 +683,10 @@ export struct VideoPage {
   private surfaceHeight: number = 211;
   /** 竖屏连播：下滑可回到的历史（进连播时开始记） */
   private portraitHistory: Array<PortraitEntry> = [];
+  /** 竖屏连播：前进历史（V2.2.2 补充）——下滑回退时把被退掉的当前视频压进来，上滑时先取它 */
+  private portraitForward: Array<PortraitEntry> = [];
+  /** 当前这条视频进入的时刻（ms）：前进历史只在 PORTRAIT_FORWARD_TTL_MS 内有效 */
+  private portraitEnterAt: number = 0;
   /** 竖屏连播：预取好的下一条（null = 还没有） */
   private portraitPrefetch: PortraitPrefetch | null = null;
   private portraitPrefetching: boolean = false;
@@ -486,6 +696,72 @@ export struct VideoPage {
   private danmakuResume: boolean = false;
   /** 因为「压栈打开下一个视频」而临时暂停：返回本页时自动接上 */
   private pausedForPush: boolean = false;
+  /**
+   * V2.1.9：用户主动暂停意图。双击 / 播控暂停等都置位；
+   * 回前台、进小窗、设置变更等所有「自动续播」路径必须先查它，
+   * 否则「用户暂停 → 锁屏 → 系统把画面交给小窗」会被误判成「本来就该在播」而自动起播。
+   */
+  private userPaused: boolean = false;
+
+  /**
+   * V2.1.9：屏幕已锁（SCREEN_OFF）。锁屏一律暂停，且这次锁屏期间所有自动续播 /
+   * 自动进小窗路径都必须让路；解锁（SCREEN_ON）由 onAppForeground 清掉，但绝不自动起播。
+   */
+  private screenOff: boolean = false;
+  /** 锁屏事件订阅回调，退出时注销 */
+  private screenOffHandler: (() => void) | undefined = undefined;
+  /** 解锁事件订阅回调，退出时注销 */
+  private screenOnHandler: (() => void) | undefined = undefined;
+
+  /** 同步「用户主动暂停」意图到页面与播放器两层（播放器重建后也要记住） */
+  private setUserPaused(paused: boolean): void {
+    this.userPaused = paused;
+    this.player.setUserPausedByIntent(paused);
+  }
+
+  /** 当前是否处于移动网络（蜂窝）；无法判断网络类型时按 WiFi 处理，不阻塞自动播放 */
+  private isMobileNetwork(): boolean {
+    try {
+      if (!connection.hasDefaultNetSync()) {
+        return false;
+      }
+      const caps: connection.NetCapabilities = connection.getNetCapabilitiesSync(connection.getDefaultNetSync());
+      const bearers: Array<connection.NetBearType> = caps.bearerTypes ?? [];
+      if (bearers.indexOf(connection.NetBearType.BEARER_CELLULAR) >= 0 &&
+        bearers.indexOf(connection.NetBearType.BEARER_WIFI) < 0) {
+        return true;
+      }
+    } catch (err) {
+      // 网络能力查询失败时按 WiFi 处理
+    }
+    return false;
+  }
+
+  /** 自动播放 / 移动网络允许播放开关变化：按当前网络重新计算是否允许自动播放 */
+  private onAutoPlayPrefChanged(): void {
+    const mobile: boolean = this.isMobileNetwork();
+    this.autoAllowed = this.autoPlay && (!mobile || this.mobileAutoPlay);
+  }
+
+  /**
+   * 系统锁屏（V2.1.9）：当前正在播的这一页立刻暂停，并记下锁屏态。
+   * 不区分用户是否主动暂停过——锁屏一律停；解锁后由用户手动点播放才恢复。
+   */
+  private onScreenOff(): void {
+    this.screenOff = true;
+    if (!this.isCurrentPage()) {
+      return;
+    }
+    this.setUserPaused(true);
+    this.interrupted = false;
+    this.clearHiddenWatchdog();
+    this.disarmPiPAutoStart();
+    this.stopBackgroundTask();
+    if (this.player.isPlaying) {
+      this.player.pause();
+    }
+    this.syncPlaybackSession(true);
+  }
   /** 竖屏化视频拖动时的起始额外高度 */
   private displayDragBase: number = 0;
   /** 工具行那颗箭头这次按下是否已经变成「拖动」（true 时松手走拉伸收尾，不再当点击） */
@@ -493,10 +769,13 @@ export struct VideoPage {
 
   // 弹幕
   /** 弹幕画布上下文（全局只有一块，画在画面盒里，跟着画面一起平移） */
-  private danmakuCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
+  private danmakuCtx: CanvasRenderingContext2D =
+    new CanvasRenderingContext2D(new RenderingContextSettings(true), LengthMetricsUnit.PX);
   private danmakuReady: boolean = false;
   private danmakuWidth: number = 0;
   private danmakuHeight: number = 0;
+  /** 诊断用：上一套弹幕几何的签名，避免每帧刷日志 */
+  private danmakuLogSig: string = '';
   /** 当前视频的全部弹幕（按时间升序） */
   private danmakuList: Array<DanmakuItem> = [];
   /** 屏幕上正在动的弹幕 */
@@ -520,6 +799,8 @@ export struct VideoPage {
   private danmakuWasOn: boolean = true;
   /** 1vp 等于多少物理像素：Canvas 的 font 用 px，坐标用 vp，字号必须换算 */
   private danmakuRatio: number = 0;
+  /** 上一帧的画面签名：相同的帧直接跳过重绘（暂停时不再空转，V2.1.8） */
+  private danmakuFrameKey: string = '';
 
   // 手势状态
   private gestureMode: string = '';
@@ -532,6 +813,10 @@ export struct VideoPage {
   private holdSpeedActive: boolean = false;
   /** DASH 音轨失败后的单文件回落只做一次，避免反复重建播放器 */
   private audioFallbackTried: boolean = false;
+  /** 「有进度没画面」时的单文件回落也只做一次（V2.1.6） */
+  private videoFallbackTried: boolean = false;
+  /** 小窗里「有进度没画面」的原地自救次数（V2.1.7）：两次还不行才回落换源 */
+  private stallRecoveries: number = 0;
   /**
    * 消息定位到的那条评论（V2.1.6）。
    *
@@ -563,14 +848,47 @@ export struct VideoPage {
     PlaybackGuard.claim(this.playbackOwner);
   }
 
+  /**
+   * 本页是否是「用户当前正在看的这一份」（V2.1.7）。
+   *
+   * 播放页可能有多份实例同时活着（竖屏连播、推荐跳转、返回后没销毁干净），
+   * 它们都订阅了应用前后台事件、也都有各自的 PiPController / 长时任务。
+   * 退到桌面时如果每一份都去起小窗、申请任务、恢复播放，就会互相顶掉：
+   * 小窗冻住、旧视频的声音被放出来、长时任务互抢后失败。
+   *
+   * 判定：持有播放权（activeId）的才算；刚被隐藏 2 秒内的也算（退桌面的 onHidden
+   * 与 onBackground 没有固定顺序，给一点宽限，避免把当前页误判成旧页面）。
+   * 被自己压住（pushedChild）或正在退页（leavingPage）的页面一律不算。
+   */
+  private isCurrentPage(): boolean {
+    if (this.pipActive || this.pipStarting) {
+      return true;
+    }
+    if (this.pushedChild || this.leavingPage) {
+      return false;
+    }
+    if (PlaybackGuard.isOwner(this.playbackOwner)) {
+      return true;
+    }
+    if (PlaybackGuard.ownerId().length > 0) {
+      // 播放权已经归别的页面了，本页只是残留实例
+      return false;
+    }
+    if (this.pageVisible) {
+      return true;
+    }
+    return this.hiddenAtMs > 0 && Date.now() - this.hiddenAtMs < 2000;
+  }
+
   private pauseByGuard(): void {
     if (this.player.isPlaying) {
       console.info('MuLi playback stolen by another page: pause this one');
       this.pausedForPush = true;
       this.player.pause();
     }
-    // 小窗里还在放也算「另一路」：把窗口一并收掉，别留一个没有主的画面
-    if (this.pipActive) {
+    // 小窗里还在放也算「另一路」：把窗口一并收掉，别留一个没有主的画面。
+    // 但只收自己名下的窗口：别的页面刚起的小窗不能被旧页面的抢占回调掐掉（V2.1.7）。
+    if (this.pipActive && PiPRegistry.isOwner(this.pipPageId)) {
       this.pipSuppressed = true;
       this.stopPiP();
     }
@@ -587,7 +905,19 @@ export struct VideoPage {
    * 只是销毁回调没来，自己把声音与小窗收掉。连续两次都确认不到才动手，避免转场的那一两帧误判。
    */
   private checkZombiePage(): void {
-    if (this.appInBackground || this.pageZombieDone) {
+    if (this.pageZombieDone) {
+      return;
+    }
+    /**
+     * 小窗在的时候一律不判僵尸（V2.1.6）。
+     *
+     * 画面被系统搬进小窗渲染，或者本页被别的页面盖住，根节点都可能取不到 ——
+     * 这不代表页面死了。以前只在「已进后台」时跳过检查，于是应用内手动起小窗、
+     * 再去找别的页面，几秒后就会被自己误判成僵尸、把小窗掐掉，用户看到的就是
+     * 「应用内开小窗存活不了几秒」。页面真被销毁时 aboutToDisappear 会收尾。
+     */
+    if (this.pipActive || this.pipStarting) {
+      this.zombieMiss = 0;
       return;
     }
     let node: FrameNode | null = null;
@@ -606,7 +936,7 @@ export struct VideoPage {
     }
     this.pageZombieDone = true;
     this.stopZombieWatch();
-    console.info('MuLiVideo zombie page detected: stop playback');
+    console.info(`MuLiVideo zombie page detected: stop playback page=${this.pipPageId} pip=${this.pipActive} starting=${this.pipStarting} bg=${this.appInBackground} visible=${this.pageVisible}`);
     this.pipSuppressed = true;
     if (this.pipActive || this.pipController !== undefined) {
       this.stopPiP();
@@ -619,6 +949,11 @@ export struct VideoPage {
     this.stopZombieWatch();
     this.zombieTimer = setInterval(() => {
       this.checkZombiePage();
+      // 诊断用（2.1.9）：小窗 / 退后台期间把「所有还活着的播放器」打出来，
+      // 「回桌面后放出很早以前视频的声音」时，日志里能直接看到是哪个实例没释放
+      if (this.pipActive || this.pipStarting || this.appInBackground) {
+        console.info(`MuLiDiag pip=${this.pipActive}/${this.pipStarting} bg=${this.appInBackground} visible=${this.pageVisible} playing=${this.playing} :: ${VideoPlayer.dumpAll()}`);
+      }
     }, ZOMBIE_CHECK_MS);
   }
 
@@ -630,6 +965,13 @@ export struct VideoPage {
   }
 
   aboutToAppear(): void {
+    // V2.1.9 @搜索：富文本编辑器内容变化时同步纯文本并检测 @ 触发
+    this.composerController.onContentChanged({
+      onDidChange: () => {
+        this.syncComposerText();
+        this.detectMentionTrigger();
+      }
+    });
     this.playbackOwner = PlaybackGuard.acquire(() => {
       this.pauseByGuard();
     });
@@ -638,9 +980,16 @@ export struct VideoPage {
     this.startZombieWatch();
     this.player.onStateChange = (state: string) => {
       this.playing = state === 'playing';
+      if (state === 'paused' || state === 'stopped' || state === 'completed') {
+        this.videoBuffering = false;
+      }
       if (state === 'playing') {
         // 真开始出声了就主张一次：把还留在后台 / 被盖住的那一路停掉
         this.claimPlayback();
+        // V2.2.3：手动起播的等待态到此结束（双击、底部按钮、播控中心、重播都算）
+        this.manualPending = false;
+        // 画面已经正常在播：小窗自救的计数清零，下次卡住还能再试两次
+        this.stallRecoveries = 0;
       }
       // 播放中常亮，暂停 / 播完 / 出错立刻还系统默认，避免用户放着不动就永远不息屏
       this.setKeepScreenOn(state === 'playing');
@@ -664,6 +1013,11 @@ export struct VideoPage {
         // 起播后才接播控中心：这时画面尺寸与时长都已上报，元数据一次就是对的
         this.syncPlaybackSession(true);
         this.armPiPAutoStart();
+        this.refreshAuthorFollow();
+        // V2.2.3：手动起播模式下把底部控制条亮出来，用户一眼能看到左侧的播放按钮
+        if (this.manualPending) {
+          this.showControls();
+        }
       } else {
         this.syncPlaybackSession(true);
       }
@@ -671,11 +1025,30 @@ export struct VideoPage {
       // 播完自动连播、切集、播控中心操作都会改状态，漏一次图标就反了（V2.1.5）
       this.syncPiPControlStatus();
     };
+    this.player.onBufferingChange = (buffering: boolean) => {
+      this.videoBuffering = buffering;
+    };
     this.player.onProgress = (positionMs: number, durationMs: number) => {
       if (this.dragging) {
         return;
       }
-      this.positionMs = positionMs;
+      // V2.2.3：进度真的在前进（位置变了）且已处于播放态，说明画面已经在走，
+      // 缓冲提示必须收掉 —— 不依赖播放器再补一次 BUFFERING_END（某些机型会丢）
+      if (this.videoBuffering && this.playing && Math.abs(positionMs - this.positionRawMs) >= 1) {
+        this.videoBuffering = false;
+      }
+      /**
+       * V2.1.8 长时播放掉帧：positionMs 是 @State，原先每来一次 timeUpdate 就赋值，
+       * 而 timeUpdate 一秒能来好几次 —— 等于整页（含弹幕、评论、手势层）每秒被重建多次，
+       * 播得越久越钝，弹幕也跟着一顿一顿。
+       * 时间显示本来就只精确到秒，只有「秒数变了」才需要重绘。
+       */
+      const shownSec: number = Math.floor(positionMs / 1000);
+      this.positionRawMs = positionMs;
+      if (shownSec !== this.lastShownSec) {
+        this.lastShownSec = shownSec;
+        this.positionMs = positionMs;
+      }
       if (durationMs > 0) {
         this.durationMs = durationMs;
       }
@@ -688,6 +1061,8 @@ export struct VideoPage {
         this.historySavedAt = now;
         this.recordHistory(Math.floor(positionMs / 1000));
       }
+      // 空降助手（V2.2.1）：进度 tick 里查片段命中，自动 seek 跳过
+      this.sbAutoSkip(positionMs);
       // 播控中心的进度条靠这条推送跟手（内部按 1 秒节流）
       this.syncPlaybackSession(false);
     };
@@ -698,6 +1073,35 @@ export struct VideoPage {
       }
       this.audioFallbackTried = true;
       this.toast('高清音轨不可用，已切回兼容播放');
+      this.fallbackToSingleFile();
+    };
+    /**
+     * 有进度、没画面（V2.1.6）：DASH 视频轨的时刻在走，首帧却一帧都没送到屏幕上。
+     * 这时画面是黑的、声音还在响 —— 用户说的「音频已经开启，但是视频未播放」就是这一路。
+     * 处理方式与音轨失败一致：退回单文件 mp4，并尽量守在原来的进度上。
+     */
+    this.player.onVideoStalled = () => {
+      if (this.videoFallbackTried) {
+        return;
+      }
+      /**
+       * 小窗里先自救，不要直接换源（V2.1.7）。
+       *
+       * 小窗态下 fallbackToSingleFile 会重新走 prepare：窗口画面黑一下、声音断一截，
+       * 而且换源期间窗口可能被系统判定异常直接回收 —— 用户看到的就是「小窗卡死」。
+       * 先回到当前进度原地 play 一次，多数「有进度没新帧」都能拉回来；最多试两次。
+       */
+      if (this.pipActive || this.pipStarting) {
+        if (this.stallRecoveries < 2) {
+          this.stallRecoveries++;
+          console.warn(`MuLiVideo video stalled in PiP, recover #${this.stallRecoveries} at ${this.positionMs}ms`);
+          this.player.recoverStall();
+          return;
+        }
+      }
+      this.videoFallbackTried = true;
+      console.warn(`MuLiVideo video stalled, fallback to single file at ${this.positionMs}ms`);
+      this.toast('画面异常，已切回兼容播放');
       this.fallbackToSingleFile();
     };
     this.player.onError = (message: string) => {
@@ -750,8 +1154,17 @@ export struct VideoPage {
       this.appFgHandler = () => {
         this.onAppForeground();
       };
+      this.screenOffHandler = () => {
+        this.onScreenOff();
+      };
+      this.screenOnHandler = () => {
+        // 解锁只清锁屏态，不自动续播：userPaused 保持 true，等用户手动点播放
+        this.screenOff = false;
+      };
       hub.on('muli_app_background', this.appBgHandler);
       hub.on('muli_app_foreground', this.appFgHandler);
+      hub.on('muli_screen_off', this.screenOffHandler);
+      hub.on('muli_screen_on', this.screenOnHandler);
     } catch (err) {
       console.warn(`MuLiVideo app lifecycle bind failed: ${String(err)}`);
     }
@@ -766,17 +1179,70 @@ export struct VideoPage {
       if (this.appFgHandler !== undefined) {
         hub.off('muli_app_foreground', this.appFgHandler);
       }
+      if (this.screenOffHandler !== undefined) {
+        hub.off('muli_screen_off', this.screenOffHandler);
+      }
+      if (this.screenOnHandler !== undefined) {
+        hub.off('muli_screen_on', this.screenOnHandler);
+      }
     } catch (err) {
       // context 已销毁时忽略
     }
     this.appBgHandler = undefined;
     this.appFgHandler = undefined;
+    this.screenOffHandler = undefined;
+    this.screenOnHandler = undefined;
   }
 
-  private onAppBackground(): void {
+  private async onAppBackground(): Promise<void> {
     this.appInBackground = true;
+    console.info(`MuLiVideo appBackground pip=${this.pipActive} starting=${this.pipStarting} playing=${this.player.isPlaying} page=${this.pipPageId} visible=${this.pageVisible} hiddenAgo=${this.hiddenAtMs > 0 ? Date.now() - this.hiddenAtMs : -1}`);
+    console.info(`MuLi PiP prefs enabled=${this.pipEnabled} auto=${this.pipAutoEnter} sys=${PiPWindow.isPiPEnabled()} armed=${this.pipAutoArmed} want=${this.autoPiPWanted()}`);
+    /**
+     * 只有「用户当前在看的这一份播放页」才允许响应退后台（V2.1.7）。
+     *
+     * 栈里可能还留着多份播放页实例（竖屏连播 / 推荐跳转 / 返回没销毁干净），
+     * 它们都订阅了这条广播。旧实现里每一份都会去 armPiPAutoStart + startBackgroundTask
+     * + player.play()：小窗归属被旧页面反复接管、长时任务互抢失败、
+     * 旧视频的声音被重新 play 出来 —— 正是「小窗卡死」和「小窗卡死后响上一段视频」。
+     */
+    if (!this.isCurrentPage()) {
+      console.info(`MuLiVideo appBackground ignored: stale page=${this.pipPageId} owner=${PlaybackGuard.ownerId()}`);
+      // 残留实例在后台不能继续出声：它既不该起小窗，也不该把旧视频续上
+      if (this.player.isPlaying) {
+        this.player.pause();
+      }
+      return;
+    }
+    // 新一轮后台：宽限重启，上一轮用掉的「再等一次」额度清掉
+    this.hiddenWatchdogStrikes = 0;
+    /**
+     * V2.1.9 兜底：部分机型 / 系统版本锁屏时并不向三方应用派发 usual.event.SCREEN_OFF，
+     * 只发 onBackground。此时若直接查不到广播，就会走下面的自动小窗 / 中断续播路径，
+     * 表现就是「不双击暂停、直接锁屏依旧在播」。这里直接问系统当前是否亮屏：
+     * 灭屏等同锁屏，一律按 onScreenOff 处理（暂停 + 断小窗 + 不续播）。
+     * 必须在 pipActive / autoPiPWanted 之前判断，否则小窗会抢先把播放权接走。
+     */
+    try {
+      const screenOn: boolean = await power.isScreenOn();
+      if (!screenOn) {
+        console.info('MuLiVideo appBackground screen off (fallback): treat as lock screen');
+        this.onScreenOff();
+        return;
+      }
+    } catch (err) {
+      // 个别机型查询失败，退回广播 / 原有逻辑
+      console.warn(`MuLiVideo isScreenOn failed: ${String(err)}`);
+    }
     // 画中画里画面还在播，退到后台不能停——停了小窗就是一张静止画面
     if (this.pipActive) {
+      return;
+    }
+    // V2.1.9：锁屏 / 用户主动暂停期间一律不进小窗、不后台续播
+    // （onScreenOff 已置 userPaused；解锁只清 screenOff，userPaused 要等用户手动点播放才清）
+    if (this.screenOff || this.userPaused) {
+      this.player.pause();
+      this.stopBackgroundTask();
       return;
     }
     // V2.1.3：已开启「退后台自动进小窗」，系统会紧接着把画面交给小窗。
@@ -784,10 +1250,16 @@ export struct VideoPage {
     if (this.autoPiPWanted()) {
       // onHidden 可能抢在前面把播放停了 / 把登记撤了，这里补一次：登记要幂等重开，画面要接着走
       this.armPiPAutoStart();
-      // 长时任务在这儿才申请：前台看视频时不必常驻一条「后台播放中」的通知，
-      // 退后台这一下又还有足够时间把任务挂上（小窗起来后进程本来也不会被挂起）
+      // V2.1.9：按真实播放状态记录「进小窗前是否在播」。
+      // 用户主动暂停后锁屏时 isPlaying=false，这里不能再写死 true，
+      // 否则小窗起来时会把用户暂停的视频又播起来（双击暂停→锁屏自动播放）。
+      this.pipPlayingBefore = this.player.isPlaying && !this.userPaused;
+      // 关键：先撤掉 onHidden 挂的那个短宽限看门狗，再按「等小窗」的宽限重挂一次，
+      // 否则小窗建窗慢一点就被提前 pause，小窗出来就是一张冻图（「小窗卡死」的根因）
+      this.armHiddenWatchdog();
+      // V2.1.6：起门前先拿长时任务（与手动进小窗同一条路），否则自动小窗里播放器会被系统冻住
       this.startBackgroundTask();
-      if (!this.player.isPlaying && this.pipKeepPlaying) {
+      if (!this.player.isPlaying && this.pipKeepPlaying && this.pipPlayingBefore && !this.userPaused) {
         this.player.play();
       }
       return;
@@ -797,28 +1269,42 @@ export struct VideoPage {
       return;
     }
     this.interrupted = true;
-    this.interruptMs = this.positionMs;
+    this.interruptMs = this.positionRawMs;
     this.player.pause();
   }
 
   private async onAppForeground(): Promise<void> {
+    console.info(`MuLiVideo appForeground pip=${this.pipActive} interrupted=${this.interrupted} playing=${this.player.isPlaying} page=${this.pipPageId} visible=${this.pageVisible} screenOff=${this.screenOff}`);
     this.appInBackground = false;
     this.clearHiddenWatchdog();
+    this.hiddenWatchdogStrikes = 0;
+    // V2.1.9：解锁回前台只清锁屏态，绝不因为锁屏这一下自动续播（用户得手动点播放）
+    if (this.screenOff) {
+      this.screenOff = false;
+      this.interrupted = false;
+      return;
+    }
+    // 旧页面实例不许把「被中断的上一段视频」续播出来（V2.1.7）
+    if (!this.isCurrentPage()) {
+      return;
+    }
     if (this.pipActive) {
       return;
     }
-    if (!this.interrupted) {
+    if (!this.interrupted || this.userPaused) {
+      // V2.1.9：用户主动暂停的，回前台不自动续播
       return;
     }
     this.interrupted = false;
     if (!this.prefs.continuePlay) {
       return;
     }
-    const target: number = this.interruptMs > 0 ? this.interruptMs : this.positionMs;
+    const target: number = this.interruptMs > 0 ? this.interruptMs : this.positionRawMs;
     if (target > 0) {
       this.player.seek(target);
     }
     await this.player.play();
+    this.player.ensureAudio();
     this.showControls();
     this.showHud('已从中断处继续播放');
   }
@@ -851,8 +1337,14 @@ export struct VideoPage {
    * 代价是画面所有权在小窗手上——此时原页面不可见，页面里的弹幕层也不会被看到（预期行为）。
    */
   private async ensurePiPController(): Promise<boolean> {
+    const surface: string = this.currentSurfaceId();
     if (this.pipController !== undefined) {
-      return true;
+      // 复用前提：还是同一颗画布。页面重建 / 画布换过就必须重绑，否则小窗出来了画面却冻在旧表面上。
+      // 旧实现每次起窗都 stopPiP + 重建，反而把「本来好好的会话」也一起拆了（V2.1.6）
+      if (surface.length === 0 || this.pipSurfaceId === surface) {
+        return true;
+      }
+      await this.resetPiPController();
     }
     const config: PiPWindow.PiPConfiguration = {
       context: this.context(),
@@ -879,6 +1371,7 @@ export struct VideoPage {
         this.onPipAction(event);
       });
       this.pipController = controller;
+      this.pipSurfaceId = surface;
       return true;
     } catch (err) {
       this.pipController = undefined;
@@ -888,21 +1381,55 @@ export struct VideoPage {
   }
 
   /**
-   * 画中画设置改动（任一处设置页改了立刻生效，不用重进播放页）。
+   * 画中画三项开关的联动（V2.1.6）。
    *
-   * 「自动进小窗」是系统级的常驻开关，必须在设置变化时主动开 / 关，
-   * 否则用户把它关掉之后，退到桌面仍然会自动弹小窗。
+   * 以前这里只管「自动进小窗」的登记：另外两项（后台画中画总开关、进小窗不暂停）
+   * 只在起播那一刻读一次，所以用户在设置里改完总觉得「要重启才生效」。现在每一项
+   * 改动都当场落到正在播的这一条上，不必重进播放页、更不必重启应用：
+   * - 总开关关掉：撤掉系统自动拉起，正在放的小窗也一并收掉；
+   * - 「不自动进小窗」关掉：撤掉系统登记，退到桌面不再弹窗；
+   * - 「进小窗不暂停」：小窗正开着就按新值暂停 / 续播；
+   * - 「画中画显示弹幕」：小窗正开着就当场停 / 启弹幕绘制循环。
    */
   private onPipPrefsChanged(): void {
-    if (this.autoPiPWanted()) {
-      this.armPiPAutoStart();
+    if (!this.pipEnabled) {
+      // 总开关关掉：手动按钮已经拦住新请求，这里把已经在放的小窗也停掉
+      this.disarmPiPAutoStart();
+      if (this.pipActive || this.pipStarting) {
+        this.pipSuppressed = true;
+        this.stopPiP();
+      }
+      // 关掉总开关就别再占着小窗归属，否则下一条视频想开窗会被这条空归属挡住（V2.1.7）
+      PiPRegistry.release(this.pipPageId);
+      if (!this.pipActive) {
+        this.stopBackgroundTask();
+      }
       return;
     }
-    this.disarmPiPAutoStart();
-    // 关掉自动小窗后不再需要常驻后台：前台时把长时任务收掉，免得通知栏一直挂着
-    if (!this.pipActive) {
-      this.stopBackgroundTask();
+    if (this.autoPiPWanted()) {
+      this.armPiPAutoStart();
+    } else {
+      this.disarmPiPAutoStart();
+      // 只用不上自动小窗时不必常驻后台：前台把长时任务收掉，通知栏别一直挂着
+      if (!this.pipActive) {
+        this.stopBackgroundTask();
+      }
     }
+    if (!this.pipActive) {
+      return;
+    }
+    // 小窗正在放：另外两项当场生效
+    if (!this.pipKeepPlaying && this.player.isPlaying) {
+      this.player.pause();
+    } else if (this.pipKeepPlaying && !this.player.isPlaying && this.pipPlayingBefore && !this.userPaused) {
+      this.player.play();
+    }
+    if (this.pipDanmaku) {
+      this.startDanmakuLoop();
+    } else {
+      this.stopDanmakuLoop();
+    }
+    this.syncPiPControlStatus();
   }
 
   /** 规格里的「退到桌面 / 切到别的应用自动进小窗」是否具备条件（开关 + 系统支持） */
@@ -913,23 +1440,42 @@ export struct VideoPage {
   /**
    * 退后台兜底：小窗迟迟没起来时把画面停住。
    * 自动小窗在个别机型 / 系统开关下会静默失败，不停的话声音会留在后台空响。
+   *
+   * V2.1.7：
+   * - 窗口已经登记在本页名下（PiPRegistry）时绝不暂停 —— pipActive 标志可能还没随
+   *   STARTED 回调落地，旧实现会在这个空档把画面停掉，小窗起来就是冻图；
+   * - 自动小窗只是起得慢（系统建窗 + 复制画布要 3~4 秒）时多给一个周期，
+   *   并重新登记一次自动拉起，而不是提前 pause 造成「小窗卡死」。
    */
   private armHiddenWatchdog(): void {
     this.clearHiddenWatchdog();
     this.hiddenWatchdog = setTimeout(() => {
       this.hiddenWatchdog = -1;
-      if (this.pipActive || !this.appInBackground) {
+      if (this.pipActive || this.pipStarting || !this.appInBackground) {
+        return;
+      }
+      if (PiPRegistry.isOwner(this.pipPageId)) {
+        console.info(`MuLi PiP owned, keep playing in background page=${this.pipPageId}`);
+        return;
+      }
+      if (this.autoPiPWanted() && !this.pipSuppressed && this.player.isPlaying && this.hiddenWatchdogStrikes < 1) {
+        this.hiddenWatchdogStrikes++;
+        console.info(`MuLi PiP still starting: extend grace (${this.hiddenWatchdogStrikes}) page=${this.pipPageId}`);
+        // 自动拉起可能被旧页面 disarm 过，或系统登记丢了：重开一次再等
+        this.disarmPiPAutoStart();
+        this.armPiPAutoStart();
+        this.armHiddenWatchdog();
         return;
       }
       if (this.player.isPlaying) {
         console.info('MuLi PiP auto-start silent fail: pause in background');
         this.interrupted = true;
-        this.interruptMs = this.positionMs;
+        this.interruptMs = this.positionRawMs;
         this.player.pause();
       }
       // 小窗没起来就不用后台跑了，把长时任务收掉，通知栏别留一条空任务
       this.stopBackgroundTask();
-    }, 2400);
+    }, PIP_WAIT_MS);
   }
 
   private clearHiddenWatchdog(): void {
@@ -966,6 +1512,16 @@ export struct VideoPage {
     if (this.pipAutoArmed || this.pipStarting || this.videoParam.bvid.length === 0) {
       return;
     }
+    // 被盖住的旧页面不许登记自动小窗：否则退到桌面时系统拉起的是旧视频（V2.1.7）
+    if (!this.isCurrentPage()) {
+      console.info(`MuLi PiP arm skipped: stale page=${this.pipPageId}`);
+      return;
+    }
+    // 只有持有播放权的这一页才能把系统级的「自动进小窗」登记在自己身上
+    if (!PlaybackGuard.isOwner(this.playbackOwner) && !this.pipActive && !this.pipStarting) {
+      console.info(`MuLi PiP arm skipped: not playback owner page=${this.pipPageId}`);
+      return;
+    }
     // 两个开关任一关掉都不该自动起小窗：默认「自动进小窗」是关的，只保留手动点小窗按钮
     if (!this.autoPiPWanted()) {
       return;
@@ -980,10 +1536,6 @@ export struct VideoPage {
       return;
     }
     this.pipArmTries = 0;
-    // 自动小窗同样要接管归属：否则旧页面残留的小窗会一直挂在桌面上（V2.1.5）
-    PiPRegistry.takeOver(this.pipPageId, () => {
-      this.yieldPiP();
-    });
     const ready: boolean = await this.ensurePiPController();
     if (!ready) {
       return;
@@ -992,6 +1544,11 @@ export struct VideoPage {
     if (controller === undefined) {
       return;
     }
+    // 自动小窗同样要接管归属：否则旧页面残留的小窗会一直挂在桌面上（V2.1.5）。
+    // 放在拿到控制器之后：控制器都拿不到就接管，会留下一条永远不关的「空归属」（V2.1.7）
+    PiPRegistry.takeOver(this.pipPageId, () => {
+      this.yieldPiP();
+    });
     try {
       // 真实比例可能比 create 那会儿才拿到（onVideoSize 晚于 prepared）：登记前按最新宽高对齐一次
       controller.updateContentSize(this.pipContentWidth(), this.pipContentHeight());
@@ -1004,6 +1561,7 @@ export struct VideoPage {
       console.info(`MuLi PiP auto-start armed: ${this.pipContentWidth()}x${this.pipContentHeight()}`);
     } catch (err) {
       this.pipAutoArmed = false;
+      PiPRegistry.release(this.pipPageId);
       console.warn(`MuLi PiP auto-start failed: ${String(err)}`);
     }
   }
@@ -1019,10 +1577,13 @@ export struct VideoPage {
       return;
     }
     this.pushedChild = true;
+    // 进 UP 主页时视频不停：转小窗浮在主页上方（推荐视频等其它压栈仍按原逻辑暂停）
+    this.pushWantsPiP = name === 'user';
     // 兜底：万一这次压栈没成（栈已变空等），别让标记一直挂着，
     // 否则下一次退到桌面会被误判成「被别的页面盖住」，自动小窗就又不起作用了
     setTimeout(() => {
       this.pushedChild = false;
+      this.pushWantsPiP = false;
     }, 1500);
     pushParamPage(this.pathStack, name, param);
   }
@@ -1047,6 +1608,7 @@ export struct VideoPage {
       return;
     }
     this.pipStarting = true;
+    console.info(`MuLiPiP enter request page=${this.pipPageId} playing=${this.player.isPlaying} surface=${this.currentSurfaceId().length > 6 ? this.currentSurfaceId().slice(-6) : 'none'} armed=${this.pipAutoArmed}`);
     // 用户主动再开小窗，就取消「上次关窗后别自动再开」的抑制
     this.pipSuppressed = false;
     // 先乐观置位：startPiP 一返回系统就会把应用切到后台，
@@ -1054,8 +1616,20 @@ export struct VideoPage {
     this.pipPlayingBefore = this.player.isPlaying;
     this.pipActive = true;
     try {
-      // 先拆掉旧会话再建：绑到失效 surface 上就是「小窗卡死」的那一类（V2.1.6）
-      await this.resetPiPController();
+      /**
+       * 长时任务保留（V2.1.6 复核结论）。
+       *
+       * 2.1.5 曾怀疑「挂着 AUDIO_PLAYBACK 会让应用被当成后台音频应用、小窗画面被停」，
+       * 但这个长时任务从 2.1.2 就在、2.1.4 的小窗是正常的 —— 它不是这一轮卡死的新变量；
+       * 去掉反而会让应用在后台真的被挂起（画面和声音一起停）。所以这里维持原样：
+       * 起窗前先拿长时任务，保证小窗里的播放器不会被系统冻住。
+       *
+       * 真正的新变量是 DASH 双播放器：音轨单独一条、视频轨 HEVC 解码失败时首帧永远不来，
+       * 表现就是「声音有了、画面没出」，小窗里同样只有声音、画面冻住。
+       * 这一路的兜底在 VideoPlayer 的首帧看门狗（onVideoStalled → 回落单文件）。
+       */
+      await this.startBackgroundTask();
+      // 控制器复用与否由 ensurePiPController 按画布 surface 判断，这里不再无条件重建
       const ready: boolean = await this.ensurePiPController();
       if (!ready) {
         throw new Error('PiP controller unavailable');
@@ -1064,7 +1638,6 @@ export struct VideoPage {
       PiPRegistry.takeOver(this.pipPageId, () => {
         this.yieldPiP();
       });
-      await this.startBackgroundTask();
       let started: boolean = await this.startPiPWithSize(false);
       if (!started && this.pipAspect() < 1) {
         /**
@@ -1084,6 +1657,8 @@ export struct VideoPage {
       this.stopBackgroundTask();
       // 起不来就把控制器丢掉，下次重新建（留着会让后续每次尝试都被同一条坏会话拖住）
       this.dropPiPController();
+      // 归属也要还回去：否则这条失败记录会把后面所有页面的小窗都挡在门外（V2.1.7）
+      PiPRegistry.release(this.pipPageId);
       /**
        * 失败时**不能**再 restorePiPPlayState（它会重新 play）：
        * 起窗失败这一刻应用往往已经被系统切到后台，再 play 就是一段看不见画面、
@@ -1159,10 +1734,21 @@ export struct VideoPage {
     });
   }
 
+  /** 当前画布的 surfaceId（没就绪时返回空串，不抛） */
+  private currentSurfaceId(): string {
+    try {
+      const id: string = this.xController.getXComponentSurfaceId();
+      return id === undefined || id === null ? '' : id;
+    } catch (err) {
+      return '';
+    }
+  }
+
   /** 丢掉当前控制器：解监听、关窗、清引用，下次重新 create */
   private dropPiPController(): void {
     const controller: PiPWindow.PiPController | undefined = this.pipController;
     this.pipController = undefined;
+    this.pipSurfaceId = '';
     this.pipAutoArmed = false;
     if (controller === undefined) {
       return;
@@ -1174,9 +1760,12 @@ export struct VideoPage {
     } catch (err) {
       // 已回收时忽略
     }
-    controller.stopPiP().catch(() => {
-      // 已经不在小窗态时会抛，忽略
-    });
+    // 只关自己名下的窗口；别的页面已经接管时，这里关掉会把新小窗掐死（V2.1.7）
+    if (PiPRegistry.isOwner(this.pipPageId) || PiPRegistry.ownerPage().length === 0) {
+      controller.stopPiP().catch(() => {
+        // 已经不在小窗态时会抛，忽略
+      });
+    }
   }
 
   /**
@@ -1204,6 +1793,7 @@ export struct VideoPage {
   private async resetPiPController(): Promise<void> {
     const controller: PiPWindow.PiPController | undefined = this.pipController;
     this.pipController = undefined;
+    this.pipSurfaceId = '';
     this.pipAutoArmed = false;
     if (controller === undefined) {
       return;
@@ -1227,6 +1817,17 @@ export struct VideoPage {
     if (this.pipController === undefined) {
       return;
     }
+    /**
+     * 只关自己的窗口（V2.1.7）。
+     *
+     * 旧页面实例的僵尸自检 / 播放权抢占 / 设置变更也会走到这里；不加归属判断，
+     * 它会把新页面刚起的小窗掐掉，用户看到的就是「小窗出来一下就冻住 / 消失」。
+     */
+    if (!PiPRegistry.isOwner(this.pipPageId) && PiPRegistry.ownerPage().length > 0) {
+      console.info(`MuLiPiP stopPiP skipped: owner=${PiPRegistry.ownerPage()} page=${this.pipPageId}`);
+      return;
+    }
+    console.info(`MuLiPiP stopPiP requested page=${this.pipPageId} active=${this.pipActive} stack=${this.pipCallerHint()}`);
     try {
       await this.pipController.stopPiP();
     } catch (err) {
@@ -1234,17 +1835,34 @@ export struct VideoPage {
     }
   }
 
+  /** 诊断用：谁在关小窗 */
+  private pipCallerHint(): string {
+    try {
+      const stack: string | undefined = new Error().stack;
+      if (stack === undefined) {
+        return '';
+      }
+      const lines: string[] = stack.split('\n');
+      return lines.length > 3 ? lines[3].trim().slice(0, 70) : '';
+    } catch (err) {
+      return '';
+    }
+  }
+
   private onPipStateChanged(state: PiPWindow.PiPState, reason: string): void {
+    console.info(`MuLiPiP stateChange state=${state} reason=${reason} pipActive=${this.pipActive} pipStarting=${this.pipStarting} page=${this.pipPageId}`);
     if (state === PiPWindow.PiPState.STARTED) {
       this.pipActive = true;
+      this.hiddenWatchdogStrikes = 0;
       this.clearHiddenWatchdog();
       // 系统把应用切后台时会触发 'muli_app_background'，pipActive 为真时那边直接放行，不会暂停
       // 「进入/退出画中画不自动暂停」关掉时，进小窗这一刻把画面停住（小窗里是当前帧，不再往下走）
       if (!this.pipKeepPlaying && this.player.isPlaying) {
         this.player.pause();
-      } else if (this.pipKeepPlaying && this.pipPlayingBefore && !this.player.isPlaying) {
+      } else if (this.pipKeepPlaying && this.pipPlayingBefore && !this.player.isPlaying && !this.userPaused) {
         // 开关是「不自动暂停」：进小窗这一下的竞态把播放停了就补回来，
         // 否则表现就是「开了不暂停，偶尔进小窗还是停住」（V2.1.5）
+        // V2.1.9：用户主动暂停时不补播
         this.player.play();
       }
       // 「画中画显示弹幕」关掉时不再逐帧重绘弹幕层：小窗期间页面不可见，白跑 30fps 只费电
@@ -1268,11 +1886,33 @@ export struct VideoPage {
           this.syncPiPControlStatus();
         }
       }, 900);
+      /**
+       * 进小窗这一刻把音轨接回来（V2.1.7）。
+       *
+       * 「进/出小窗偶尔没声音」：音轨是独立播放器，小窗 STARTED 时主播放器可能被暂停再补播，
+       * 音轨却没人再调 play；另外旧页面实例的 play/pause 也会在切换瞬间把音轨摁掉。
+       * 这里在小窗控制层真正画出来的两个时间点各确认一次。
+       */
+      this.player.ensureAudio();
+      setTimeout(() => {
+        if (this.pipActive) {
+          this.player.ensureAudio();
+        }
+      }, 300);
+      setTimeout(() => {
+        if (this.pipActive) {
+          this.player.ensureAudio();
+        }
+      }, 900);
       return;
     }
     if (state === PiPWindow.PiPState.STOPPED || state === PiPWindow.PiPState.ERROR) {
       this.pipActive = false;
+      this.hiddenWatchdogStrikes = 0;
       this.pageVisible = true;
+      this.hiddenAtMs = 0;
+      // 窗口已经没了：释放归属，别让后来的页面被一条已经不存在的归属挡住（V2.1.7）
+      PiPRegistry.release(this.pipPageId);
       // 回到原页面继续画弹幕（进小窗时可能被上面的开关停掉了）
       this.startDanmakuLoop();
       this.stopBackgroundTask();
@@ -1305,16 +1945,25 @@ export struct VideoPage {
         this.pipSuppressed = true;
         if (!this.pipKeepPlaying) {
           this.player.pause();
-        } else if (this.pipPlayingBefore && !this.player.isPlaying) {
+        } else if (this.pipPlayingBefore && !this.player.isPlaying && !this.userPaused) {
           // 语义是「退出时也不自动暂停」：中途被别的分支停掉就补一次续播（V2.1.5）
+          // V2.1.9：用户主动暂停时不补播
           this.player.play();
         }
         this.syncPiPControlStatus();
+        // 回到页面时音轨也可能停在 paused：补一次，避免「退出小窗后没声音」（V2.1.7）
+        this.player.ensureAudio();
         return;
       }
       // 其它退出（系统回收 / 直接 stopPiP）：只把后台任务收掉，播放状态原样留着
       if (!this.pipKeepPlaying) {
         this.player.pause();
+      } else if (this.appInBackground) {
+        // 窗口没了、应用还在后台：没有任何可见画面，不能把声音留在后台（V2.1.7）
+        console.info(`MuLi PiP stopped in background: pause to avoid ghost audio page=${this.pipPageId}`);
+        this.player.pause();
+      } else {
+        this.player.ensureAudio();
       }
     }
   }
@@ -1323,6 +1972,8 @@ export struct VideoPage {
     if (event.controlType === PiPWindow.PiPControlType.VIDEO_PLAY_PAUSE) {
       // 必须等 toggle 真的落地再同步：toggle 是异步的，立刻读 isPlaying 拿到的还是旧值，
       // 推给小窗的就是「反过来的图标」（V2.1.5）
+      // V2.1.9：这是用户显式在小窗上点播放/暂停，同步记录暂停意图
+      this.setUserPaused(this.player.isPlaying);
       await this.player.toggle();
       this.syncPiPControlStatus();
       this.syncPlaybackSession(true);
@@ -1367,7 +2018,16 @@ export struct VideoPage {
     if (this.pipController === undefined) {
       return;
     }
-    const playing: boolean = this.player.isPlaying;
+    const playing: boolean = this.playing;
+    /**
+     * 图标取向（V2.1.7 实机定论）：status 描述的是「播放器当前是否在播」，
+     * PLAY(1) = 在播 → 小窗画暂停图标；PAUSE(0) = 已暂停 → 画三角播放图标。
+     *
+     * 2.1.5 报「图标反了」不是映射错，而是同步时机：那时用 `player.isPlaying` 在 STARTED
+     * 立刻取一次，DASH 视频轨还没进 playing，于是「在播」被当成「暂停」发出去。
+     * 2.1.6 因此把映射反了过来（在播 → PAUSE），实机就成了「在播显示三角」——反而确认了
+     * 正向映射本身是对的。现在改回正向，并用页面的 `playing`（由播放器状态回调维护）同步。
+     */
     try {
       this.pipController.updatePiPControlStatus(PiPWindow.PiPControlType.VIDEO_PLAY_PAUSE,
         playing ? PiPWindow.PiPControlStatus.PLAY : PiPWindow.PiPControlStatus.PAUSE);
@@ -1379,7 +2039,7 @@ export struct VideoPage {
 
   /** 退出画中画后按进入前的播停状态恢复（进小窗前暂停着，回来也不该自己开播） */
   private restorePiPPlayState(): void {
-    if (!this.pipPlayingBefore) {
+    if (!this.pipPlayingBefore || this.userPaused) {
       this.player.pause();
       return;
     }
@@ -1408,20 +2068,15 @@ export struct VideoPage {
       // 长时任务 + 通知栏卡片的前提：媒体会话先激活
       await this.playbackSession.attach(ctx);
       this.syncPlaybackSession(true);
-      const want: Want = {
-        bundleName: ctx.abilityInfo.bundleName,
-        abilityName: ctx.abilityInfo.name
-      };
-      const info: wantAgent.WantAgentInfo = {
-        wants: [want],
-        actionType: wantAgent.OperationType.START_ABILITY,
-        requestCode: 0,
-        actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
-      };
-      this.backgroundAgent = await wantAgent.getWantAgent(info);
-      await backgroundTaskManager.startBackgroundRunning(ctx,
-        backgroundTaskManager.BackgroundMode.AUDIO_PLAYBACK, this.backgroundAgent);
-      this.backgroundRunning = true;
+      /**
+       * 长时任务收敛成进程内唯一一份（V2.1.7）。
+       *
+       * 旧实现每个页面实例各申请一次：旧页面先申请成功、新页面再申请就失败，
+       * 而旧页面随后在 onHidden / 僵尸自检里又把任务停掉 —— 小窗还在，任务没了，
+       * 进程被挂起就是用户看到的「小窗卡死」。现在按 owner 记账，只有最后一个 owner
+       * 释放时才真的 stop（实现见 BackgroundPlaybackTask）。
+       */
+      this.backgroundRunning = await BackgroundPlaybackTask.ensure(this.pipPageId, ctx);
     } catch (err) {
       this.backgroundRunning = false;
       console.warn(`MuLi background task failed: ${String(err)}`);
@@ -1433,11 +2088,7 @@ export struct VideoPage {
       return;
     }
     this.backgroundRunning = false;
-    try {
-      await backgroundTaskManager.stopBackgroundRunning(this.context());
-    } catch (err) {
-      console.warn(`MuLi background task stop failed: ${String(err)}`);
-    }
+    await BackgroundPlaybackTask.release(this.pipPageId);
   }
 
   private pipErrorText(err: Error): string {
@@ -1524,7 +2175,7 @@ export struct VideoPage {
    */
   private seekBy(deltaMs: number): void {
     const total: number = this.durationMs > 0 ? this.durationMs : this.player.durationMs;
-    let target: number = Math.floor(this.positionMs + deltaMs);
+    let target: number = Math.floor(this.positionRawMs + deltaMs);
     if (target < 0) {
       target = 0;
     }
@@ -1532,7 +2183,9 @@ export struct VideoPage {
       target = total - 800;
     }
     this.player.seek(target);
+    this.positionRawMs = target;
     this.positionMs = target;
+    this.lastShownSec = Math.floor(target / 1000);
     this.showHud(deltaMs > 0 ? `前进 ${Math.round(deltaMs / 1000)} 秒` : `后退 ${Math.round(-deltaMs / 1000)} 秒`);
     this.syncPlaybackSession(true);
   }
@@ -1563,7 +2216,7 @@ export struct VideoPage {
     snapshot.artist = this.detail.authorName;
     snapshot.cover = this.detail.cover;
     snapshot.playing = this.player.isPlaying;
-    snapshot.positionMs = this.positionMs > 0 ? this.positionMs : this.player.positionMs;
+    snapshot.positionMs = this.positionRawMs > 0 ? this.positionRawMs : this.player.positionMs;
     snapshot.durationMs = this.durationMs > 0 ? this.durationMs : this.player.durationMs;
     snapshot.width = this.videoPixelWidth;
     snapshot.height = this.videoPixelHeight;
@@ -1573,10 +2226,14 @@ export struct VideoPage {
   /** 播控中心的播放 / 暂停 / 停止 / 跳转 / 切集指令接线 */
   private bindPlaybackSession(): void {
     this.playbackSession.onPlay = () => {
+      // V2.1.9：播控中心的播放是用户显式续播，清掉暂停意图，别再挡住自动续播
+      this.setUserPaused(false);
       this.player.play();
       this.syncPlaybackSession(true);
     };
     this.playbackSession.onPause = () => {
+      // V2.1.9：播控中心暂停也是用户主动暂停，置位防止后台自动起播
+      this.setUserPaused(true);
       this.player.pause();
       this.syncPlaybackSession(true);
     };
@@ -1587,6 +2244,8 @@ export struct VideoPage {
     this.playbackSession.onSeek = (ms: number) => {
       this.player.seek(Math.max(0, ms));
       this.positionMs = Math.max(0, ms);
+      this.positionRawMs = Math.max(0, ms);
+      this.lastShownSec = Math.floor(Math.max(0, ms) / 1000);
       this.syncPlaybackSession(true);
     };
     this.playbackSession.onFastForward = (deltaMs: number) => {
@@ -1831,10 +2490,59 @@ export struct VideoPage {
     }, 8000);
     // 消息指向的是楼中楼里的某条回复：顺带把这层展开，用户能一眼看到是谁回的
     if (subRpid.length > 0) {
-      if (target !== undefined && this.expandedRpid !== target.rpid) {
-        this.toggleSub(target);
+      await this.expandToSub(target, subRpid);
+      // 楼中楼展开以后楼层变高，原来那次 scrollToIndex 的落点已经不准了，再滚一次
+      this.scrollToComment(resolved);
+    }
+  }
+
+  /**
+   * 展开某一楼并确保 subRpid 这条子回复真的在列表里（V2.1.8）。
+   *
+   * 之前只调 toggleSub：它只拉楼中楼第 1 页（10 条），
+   * 回复层级一深消息就定位不到——用户看到的是「楼层展开了，但没有我说的那条」。
+   * 这里改成一直往后翻页直到翻到，翻不到就在末尾停下；页数封顶避免爆请求。
+   */
+  private async expandToSub(root: VideoComment, subRpid: string): Promise<void> {
+    if (this.expandedRpid !== root.rpid) {
+      this.toggleSub(root);
+    }
+    if (subRpid.length === 0) {
+      return;
+    }
+    const MAX_PAGES: number = 10;
+    for (let round = 0; round < MAX_PAGES; round++) {
+      // 等这一页回来：loadSub 是异步的，靠 subLoading 轮询等它落下
+      for (let waited = 0; waited < 40 && this.subLoading; waited++) {
+        await new Promise<void>((resolve: () => void) => {
+          setTimeout(() => {
+            resolve();
+          }, 80);
+        });
+      }
+      const hit: number = this.subComments.findIndex((c: VideoComment) => c.rpid === subRpid);
+      if (hit >= 0) {
+        console.info(`MuLiVideo locate sub hit rpid=${subRpid} round=${round} total=${this.subComments.length}`);
+        break;
+      }
+      if (this.subEnd) {
+        // 翻到底也没有：可能被删了，或接口没返回，提示但不再硬翻
+        console.info(`MuLiVideo locate sub miss rpid=${subRpid} pages=${round + 1}`);
+        this.toast('这条回复可能已被删除');
+        return;
+      }
+      const nextPage: number = this.subPage + 1;
+      await this.loadSub(false);
+      if (this.subPage === nextPage && this.expandedRpid !== root.rpid) {
+        break;
       }
     }
+    this.focusedSubRpid = subRpid;
+    setTimeout(() => {
+      if (this.focusedSubRpid === subRpid) {
+        this.focusedSubRpid = '';
+      }
+    }, 8000);
   }
 
   /**
@@ -1957,10 +2665,11 @@ export struct VideoPage {
     this.stopDanmakuLoop();
     this.clearHiddenWatchdog();
     this.stopZombieWatch();
+    // 长按三连绕圈定时器随页面销毁一起清掉
+    this.cancelTripleHold();
     // 撤销播放守卫的登记：本页的播放器马上要释放，回调里引用的对象也会失效
     PlaybackGuard.release(this.playbackOwner);
     this.playbackOwner = '';
-    PiPRegistry.release(this.pipPageId);
     if (this.controlTimer !== -1) {
       clearTimeout(this.controlTimer);
       this.controlTimer = -1;
@@ -1969,11 +2678,23 @@ export struct VideoPage {
       clearTimeout(this.hudTimer);
       this.hudTimer = -1;
     }
-    // 页面都没了，小窗必须一起收掉，否则会留一个小窗对着已释放的 surface
+    // 页面都没了，小窗必须一起收掉，否则会留一个小窗对着已释放的 surface。
+    // 例外：返回是「起小窗 + 退页」一步走的时候，窗口和播放器要交给 PiPHost 继续放，
+    // 否则小窗会立刻冻在最后一帧、声音也断掉——那就等于没进小窗。
+    const handoff: boolean = this.pipActive && this.pipController !== undefined;
     const ctrl: PiPWindow.PiPController | undefined = this.pipController;
     this.pipActive = false;
     this.pipController = undefined;
-    if (ctrl !== undefined) {
+    if (handoff && ctrl !== undefined) {
+      /**
+       * 窗口与播放器交给 PiPHost：小窗归属也一起转过去（V2.1.7）。
+       * 之前这里先 release 了归属，旧页面再接管时没有任何东西拦得住它，
+       * 新小窗刚出来就被旧页面停掉 / 被旧视频顶掉。
+       */
+      PiPHost.adopt(this.pipPageId, ctrl, this.player, () => {
+        this.stopBackgroundTask();
+      });
+    } else if (ctrl !== undefined) {
       try {
         ctrl.off('stateChange');
         ctrl.off('controlEvent');
@@ -1987,25 +2708,36 @@ export struct VideoPage {
       } catch (err) {
         // 控制器已失效时忽略
       }
-      ctrl.stopPiP().catch((err: Error) => {
-        console.warn(`MuLi PiP release failed: ${err.message}`);
-      });
+      // 只关自己名下的窗口，别把新页面正在用的小窗一起关掉（V2.1.7）
+      if (PiPRegistry.isOwner(this.pipPageId) || PiPRegistry.ownerPage().length === 0) {
+        ctrl.stopPiP().catch((err: Error) => {
+          console.warn(`MuLi PiP release failed: ${err.message}`);
+        });
+      }
+      PiPRegistry.release(this.pipPageId);
     }
-    // 页面都没了，先把系统侧的「自动进小窗」撤掉，再收长时任务
-    this.disarmPiPAutoStart();
-    // 长时任务与播放页同寿命：页面走了必须停，否则通知栏会留一条「后台播放中」
-    this.stopBackgroundTask();
+    // 页面都没了，先把系统侧的「自动进小窗」撤掉，再收长时任务；
+    // 交给 PiPHost 继续放的时候这两件事都不能做（撤了自动拉起没事，但长时任务一停，
+    // 后台的音频立刻被系统掐掉，小窗就只剩一帧画面）。
+    if (!handoff) {
+      this.disarmPiPAutoStart();
+      this.stopBackgroundTask();
+      PiPRegistry.release(this.pipPageId);
+    }
     // 播控中心 / 通知栏的卡片跟着页面一起收掉
     this.playbackSession.release();
-    if (this.prefs.continuePlay && this.videoParam.bvid.length > 0 && this.positionMs > 0) {
-      PlayerPrefs.saveProgress(this.context(), this.videoParam.bvid, this.positionMs);
+    if (this.prefs.continuePlay && this.videoParam.bvid.length > 0 && this.positionRawMs > 0) {
+      PlayerPrefs.saveProgress(this.context(), this.videoParam.bvid, this.positionRawMs);
     }
     // 关页前补一条本机观看记录（5 秒节流的那次可能刚过没多久）
-    this.recordHistory(Math.floor(this.positionMs / 1000));
+    this.recordHistory(Math.floor(this.positionRawMs / 1000));
     this.restoreBrightness();
     this.setKeepScreenOn(false);
     this.unbindAppLifecycle();
-    this.player.release();
+    // 播放器在 handoff 时归 PiPHost 所有，页面这边不能释放它
+    if (!handoff) {
+      this.player.release();
+    }
     this.restorePortrait();
     // 退出本页把避让模式还原，避免影响其它页面（搜索页等）的默认弹起行为
     this.applyAvoidMode(KeyboardAvoidMode.OFFSET);
@@ -2027,18 +2759,44 @@ export struct VideoPage {
    * prefetched 非空且 bvid 对得上时走「预热命中」分支：详情与播放地址都已经在手里，
    * 只做一次 setSource —— 竖屏连播上滑能立刻出画，靠的就是这条路径。
    */
-  private async loadDetail(prefetched?: PortraitPrefetch | null): Promise<void> {
+  private async loadDetail(prefetched?: PortraitPrefetch | null, keepForward: boolean = false): Promise<void> {
     // 换视频（竖屏连播上滑 / 点推荐）：先把上一条的最终进度写进本机历史再重置
-    this.recordHistory(Math.floor(this.positionMs / 1000));
+    this.recordHistory(Math.floor(this.positionRawMs / 1000));
+    // V2.2.2 补充：除了「回退 / 前进」这两种连播导航，任何换片都让前进历史作废
+    if (!keepForward) {
+      this.portraitForward = [];
+    }
+    this.portraitEnterAt = Date.now();
     this.loading = true;
     this.errorText = '';
     this.showRecommendCard = false;
     this.playEnded = false;
     this.displayExtra = 0;
     this.started = false;
+    this.videoBuffering = false;
     this.positionMs = 0;
+    this.positionRawMs = 0;
+    this.lastShownSec = -1;
     this.playError = '';
     this.playRetried = false;
+    // V2.1.9：换视频是全新的播放，用户暂停意图随之清掉（否则新视频的 prepared 自动播会被挡住）
+    // V2.2.3：关闭「视频自动播放」时反过来 —— 新视频 prepared 后只加载不自动起播，等用户手动点播放
+    // V2.2.3 二次补充：移动网络下还需「移动网络下允许播放」开关，未开启时提示并停手动起播
+    const mobile: boolean = this.isMobileNetwork();
+    const allowed: boolean = this.autoPlay && (!mobile || this.mobileAutoPlay);
+    this.autoAllowed = allowed;
+    if (mobile && this.autoPlay && !this.mobileAutoPlay) {
+      this.toast('请在我的-设置-播放设置-播放器开启移动网络允许播放');
+    } else if (mobile && allowed && !mobileFirstTipShown) {
+      mobileFirstTipShown = true;
+      this.toast('移动网络播放中，请注意流量消耗！');
+    }
+    this.setUserPaused(!allowed);
+    this.manualPending = !allowed;
+    // 换视频后两类回落都重新计一次（音轨失败 / 有进度没画面）
+    this.audioFallbackTried = false;
+    this.videoFallbackTried = false;
+    this.stallRecoveries = 0;
     this.resetComments();
     // 换视频：弹幕列表 / 时钟 / 点赞态都属于上一条，先全部清掉再按新视频拉
     this.resetDanmaku();
@@ -2054,6 +2812,9 @@ export struct VideoPage {
       if (warm !== null && warm.param.bvid === this.videoParam.bvid && warm.source.url.length > 0) {
         const ready: VideoDetail = warm.detail;
         this.detail = ready;
+        RecommendProfile.recordView(ready.tname);
+        this.applyBriefPrefs();
+        this.loadTags(ready.bvid);
         this.videoParam.bvid = ready.bvid;
         this.videoParam.aid = ready.aid;
         if (ready.cid > 0) {
@@ -2068,6 +2829,7 @@ export struct VideoPage {
         this.loadRecommendList(ready.bvid);
         this.loadLikeState();
         this.loadDanmaku();
+        this.loadSponsorSegments();
         if (this.infoTabIndex === 1 && !this.commentLoaded) {
           this.loadComments(true);
         }
@@ -2076,6 +2838,9 @@ export struct VideoPage {
       }
       const info: VideoDetail = await VideoService.detail(this.videoParam.bvid, this.videoParam.aid);
       this.detail = info;
+      RecommendProfile.recordView(info.tname);
+      this.applyBriefPrefs();
+      this.loadTags(info.bvid);
       this.videoParam.bvid = info.bvid;
       this.videoParam.aid = info.aid;
       if (info.cid > 0) {
@@ -2087,6 +2852,7 @@ export struct VideoPage {
         this.resumeMs = await PlayerPrefs.loadProgress(this.context(), this.videoParam.bvid);
       }
       this.loading = false;
+      this.loadSponsorSegments();
       await this.loadPlayUrl();
       // 作者粉丝/投稿与推荐列表都是「补充信息」，异步加载、失败静默，不能拖慢起播
       this.loadAuthorStat(info.authorMid);
@@ -2107,14 +2873,15 @@ export struct VideoPage {
 
   /** DASH 音轨不可用时的回落：重新取单文件 mp4，尽量保持在原进度 */
   private async fallbackToSingleFile(): Promise<void> {
-    const position: number = this.positionMs;
+    const position: number = this.positionRawMs;
     try {
       const url: string = await VideoService.playUrl(
         this.videoParam.bvid, this.videoParam.cid, this.videoParam.aid, this.prefs.quality);
-      await this.player.setSource(url);
+      // V2.2.2 补充：setSource 后 prepared 尚未到达，直接 seek() 会被丢弃 → 先预设恢复位置
       if (position > 1000) {
-        this.player.seek(position);
+        this.player.setRestorePosition(position);
       }
+      await this.player.setSource(url);
     } catch (err) {
       console.warn(`MuLiVideo single-file fallback failed: ${String(err)}`);
     }
@@ -2152,11 +2919,40 @@ export struct VideoPage {
   }
 
   /**
+   * 换视频后按「快捷操作」设置复位简介区（V2.1.6）。
+   *
+   * 只在这里执行一次：之后用户手动折叠 / 展开就听用户的，不能在设置变化或
+   * 每次重绘时又把它掰回去，否则用户收起简介、只要界面刷新一下又自己弹开。
+   */
+  private applyBriefPrefs(): void {
+    this.briefExpanded = this.briefAutoExpand;
+    this.tagList = [];
+  }
+
+  /**
+   * 稿件标签（V2.1.6）：异步补一条请求，失败静默。
+   *
+   * 返回时如果已经换过视频，就把结果丢掉 —— 否则 A 的标签会贴到 B 的简介上。
+   */
+  private async loadTags(bvid: string): Promise<void> {
+    try {
+      const list: Array<string> = await VideoService.tags(bvid);
+      if (this.videoParam.bvid !== bvid) {
+        return;
+      }
+      this.tagList = list;
+      RecommendProfile.recordTags(list);
+    } catch (err) {
+      console.warn(`MuLiVideo tags ignored: ${String(err)}`);
+    }
+  }
+
+  /**
    * 播放页下方推荐列表。
    *
    * 走「相关推荐」而不是首页信息流：feed 是按账号口味随机出的，跟当前这条视频没关系，
    * 看完一个装机视频下面推美妆，观感就是「跳脱」。related 由服务端按分区 / 标签 / 共同观众算，
-   * 顺序即相关度，这里只做去重、过滤当前视频与命中过滤词的条目，最多 8 条。
+   * 顺序即相关度，这里只做去重、过滤当前视频与命中过滤词的条目，最多 12 条（V2.2.1）。
    */
   private async loadRecommendList(bvid: string): Promise<void> {
     this.recommendLoading = true;
@@ -2169,7 +2965,8 @@ export struct VideoPage {
           !PlayerPrefs.hitKeyword(cards[i].title, blocked)) {
           list.push(cards[i]);
         }
-        if (list.length >= 8) {
+        // V2.2.1：相关推荐上限放宽到 12 条（原来 8 条），横竖屏同一份列表
+        if (list.length >= 12) {
           break;
         }
       }
@@ -2182,6 +2979,65 @@ export struct VideoPage {
       console.warn(`MuLiVideo recommend list failed: ${String(err)}`);
     }
     this.recommendLoading = false;
+  }
+
+  // ---------------- 空降助手（V2.2.1） ----------------
+
+  /** 空降开关 / 分类变化：重置跳过记录并按新配置重拉片段 */
+  private onSbPrefChanged(): void {
+    this.sbSkipped = new Set<string>();
+    this.loadSponsorSegments();
+  }
+
+  /** 拉当前视频的空降片段：总开关关、无 cid 或接口失败都清空，不影响播放 */
+  private loadSponsorSegments(): void {
+    const bvid: string = this.videoParam.bvid;
+    const cid: number = this.videoParam.cid;
+    if (!this.sbEnabled || bvid.length === 0 || cid <= 0) {
+      this.sponsorSegments = [];
+      return;
+    }
+    const enabled: Array<string> = PlayerPrefs.sbCategoryList(this.prefs.sbCategories);
+    if (enabled.length === 0) {
+      this.sponsorSegments = [];
+      return;
+    }
+    SponsorBlockService.segments(bvid, cid).then((all: Array<SponsorSegment>) => {
+      // 旧视频的响应晚到：丢弃，防止把上个视频的片段套到当前进度上
+      if (this.videoParam.bvid !== bvid) {
+        return;
+      }
+      // 只保留可自动执行的动作：skip（跳过片段）与 poi（跳到精彩点）
+      this.sponsorSegments = all.filter((seg: SponsorSegment) =>
+        enabled.indexOf(seg.category) >= 0 &&
+        (seg.actionType === 'skip' || seg.actionType === 'poi' || seg.actionType.length === 0));
+    }).catch(() => {
+      // 失败静默：空降助手是补充信息
+    });
+  }
+
+  /**
+   * 进度 tick 里的自动跳段：当前位置落在某片段内就 seek 到片段尾部。
+   * 每个片段一次会话只跳一次（用户手动拖回去不强行拽走）；跳过记一次社区上报。
+   */
+  private sbAutoSkip(positionMs: number): void {
+    if (!this.sbEnabled || this.dragging || this.sponsorSegments.length === 0) {
+      return;
+    }
+    for (let i = 0; i < this.sponsorSegments.length; i++) {
+      const seg: SponsorSegment = this.sponsorSegments[i];
+      if (positionMs >= seg.startMs && positionMs < seg.endMs && !this.sbSkipped.has(seg.uuid)) {
+        this.sbSkipped.add(seg.uuid);
+        // poi（精彩看点）是「跳到该点看」，其余分类跳到片段尾部
+        const target: number = seg.actionType === 'poi' ? seg.startMs : seg.endMs;
+        this.player.seek(target);
+        this.danmakuClockPos = target;
+        this.danmakuClockAt = Date.now();
+        SponsorBlockService.reportViewed(seg.uuid);
+        this.toast(`空降助手：已跳过${SponsorCategory.shortTitle(seg.category)}片段`);
+        break;
+      }
+    }
   }
 
   // ---------------- 点赞 ----------------
@@ -2201,6 +3057,9 @@ export struct VideoPage {
       if (this.detail.aid === aid) {
         this.liked = relation.liked;
         this.favored = relation.favored;
+        // V2.2.1 投币：接口只有「投没投过」，枚数拿不到——已投时按 2 枚占位（1 币按钮置灰）
+        this.coined = relation.coined;
+        this.coinGiven = relation.coined ? 2 : 0;
       }
     } catch (err) {
       console.warn(`MuLiVideo like state failed: ${String(err)}`);
@@ -2233,6 +3092,9 @@ export struct VideoPage {
     this.syncLikeText();
     try {
       await InteractiveService.setLike(aid, target);
+      if (target) {
+        RecommendProfile.boostTags(this.tagList);
+      }
       this.toast(target ? '已点赞' : '已取消点赞');
     } catch (err) {
       if (this.detail.aid === aid) {
@@ -2253,6 +3115,138 @@ export struct VideoPage {
       return;
     }
     this.likeTextUi = this.detail.likeText.length > 0 ? this.detail.likeText : '';
+  }
+
+  // ---------------- 投币（V2.2.1） ----------------
+
+  /** 投币数展示文案：本地 ±n 后重新格式化，避免从「1.2万」反算 */
+  private syncCoinText(delta: number): void {
+    const parsed: number = parseInt(this.detail.coinText, 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      this.detail.coinText = shortCount(Math.max(0, parsed + delta));
+      return;
+    }
+    // 原文案是「1.2万」这类缩写，反算不出原值：投币成功后直接翻倍口径不合适，保持原文案即可
+    // （接口统计稍有延迟，下次进页面会拿到新值）
+  }
+
+  /** 打开投币面板（系统半模态，横竖屏共用同一面板） */
+  private openCoinSheet(): void {
+    if (!BiliCookie.isLogin()) {
+      this.toast('请先登录后再投币');
+      return;
+    }
+    if (this.detail.aid <= 0) {
+      this.toast('视频信息还没就绪');
+      return;
+    }
+    // 只投过 1 币时面板里 1 币置灰；relation 拿不到枚数时按已投 2 枚占位
+    this.coinWithLike = false;
+    this.openSheet(SHEET_COIN);
+  }
+
+  /**
+   * 提交投币：multiply 1 或 2。
+   * 成功后更新本面板状态 + 顺带点赞时同步点赞态，失败 toast 服务端原因。
+   */
+  private async submitCoin(multiply: number): Promise<void> {
+    if (this.coinBusy) {
+      return;
+    }
+    const aid: number = this.detail.aid;
+    const upMid: number = this.detail.authorMid;
+    this.coinBusy = true;
+    try {
+      await InteractiveService.addCoin(aid, multiply, this.coinWithLike, upMid);
+      RecommendProfile.boostTags(this.tagList);
+      this.coined = true;
+      this.coinGiven = Math.min(2, this.coinGiven + multiply);
+      this.syncCoinText(multiply);
+      if (this.coinWithLike && !this.liked) {
+        this.liked = true;
+        this.likeCount += 1;
+        this.syncLikeText();
+      }
+      this.toast(`投币成功（${multiply} 币）`);
+      this.closeSheet();
+    } catch (err) {
+      this.toast(err instanceof Error ? err.message : '投币失败');
+    } finally {
+      this.coinBusy = false;
+    }
+  }
+
+  /** 投币面板里的单个枚数按钮：已投满 / 余额不足的置灰逻辑交给面板自身状态 */
+  @Builder
+  coinOption(coin: number, image: Resource) {
+    Column({ space: 6 }) {
+      Image(image)
+        .width(72)
+        .height(72)
+        .objectFit(ImageFit.Contain)
+        .fillColor($r('app.color.brand_primary'))
+        .draggable(false)
+        .opacity(this.coinGiven + coin > 2 ? 0.4 : 1)
+      Text(`${coin} 币`)
+        .fontSize(13)
+        .fontColor(this.coinGiven + coin > 2
+          ? $r('app.color.text_tertiary') : $r('app.color.text_primary'))
+    }
+    .padding({ left: 18, right: 18, top: 10, bottom: 10 })
+    .borderRadius(12)
+    .backgroundColor($r('app.color.bg_field'))
+    .onClick(() => {
+      if (this.coinGiven + coin > 2) {
+        this.toast('最多给这条视频投 2 枚币');
+        return;
+      }
+      this.submitCoin(coin);
+    })
+  }
+
+  /** 投币面板（系统半模态）：两个枚数 + 同时点赞勾选（参考 B 站投币弹窗） */
+  @Builder
+  coinSheet() {
+    Column() {
+      Row() {
+        Text('投 2 枚币')
+          .fontSize(17)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+        Blank()
+        Text(this.coinGiven >= 2 ? '已投满' : `${this.coinGiven}/2`)
+          .fontSize(12)
+          .fontColor($r('app.color.text_tertiary'))
+      }
+      .width('100%')
+      .height(40)
+      .alignItems(VerticalAlign.Center)
+
+      // V2.2.2：投币图标全应用统一用 toubi.svg，颜色由 fillColor 统一成品牌色
+      Row({ space: 12 }) {
+        this.coinOption(1, $r('app.media.toubi'))
+        this.coinOption(2, $r('app.media.toubi'))
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.Center)
+
+      Row({ space: 8 }) {
+        Checkbox({ name: 'coinLike' })
+          .select(this.coinWithLike)
+          .selectedColor($r('app.color.brand_primary'))
+          .onChange((value: boolean) => {
+            this.coinWithLike = value;
+          })
+        Text('同时点赞')
+          .fontSize(14)
+          .fontColor($r('app.color.text_secondary'))
+      }
+      .width('100%')
+      .justifyContent(FlexAlign.Center)
+      .padding({ top: 10, bottom: 4 })
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 2, bottom: 12 + this.bottomInset })
   }
 
   // ---------------- 收藏 / 稍后再看 ----------------
@@ -2406,6 +3400,7 @@ export struct VideoPage {
     this.favBusy = true;
     try {
       await LibraryService.favDealMany(aid, addIds, delIds);
+      RecommendProfile.boostTags(this.tagList);
       for (let i = 0; i < this.favFolders.length; i++) {
         const folder: FavFolder = this.favFolders[i];
         const want: boolean = this.isFolderChecked(folder);
@@ -2444,6 +3439,91 @@ export struct VideoPage {
       }
     }
     this.favored = any;
+  }
+
+  /**
+   * 一键三连（V2.2.2）：长按点赞按钮触发 —— 点赞 + 投 1 枚币 + 收进默认收藏夹。
+   *
+   * 已确认不需要自定义：币数固定 1 枚、收藏夹固定「默认」（列表里找不到含「默认」的
+   * 名称时退回第一个收藏夹）。已经做过的项会跳过，不会重复投币 / 重复收藏，
+   * 最后按「已点赞、投币；收藏已做过」这种口吻回一条 toast。
+   */
+  private async tripleAction(): Promise<void> {
+    if (!BiliCookie.isLogin()) {
+      this.toast('请先登录后再一键三连');
+      return;
+    }
+    const aid: number = this.detail.aid;
+    if (aid <= 0) {
+      this.toast('视频信息还没就绪');
+      return;
+    }
+    if (this.tripleBusy || this.likeBusy) {
+      return;
+    }
+    this.tripleBusy = true;
+    this.toast('正在一键三连…');
+    const done: Array<string> = [];
+    const skipped: Array<string> = [];
+    try {
+      // 1) 点赞
+      if (this.liked) {
+        skipped.push('点赞');
+      } else {
+        await InteractiveService.setLike(aid, true);
+        this.liked = true;
+        this.likeCount += 1;
+        this.syncLikeText();
+        RecommendProfile.boostTags(this.tagList);
+        done.push('点赞');
+      }
+      // 2) 投币：默认 1 枚；已经投满 2 枚就跳过
+      if (this.coinGiven >= 2) {
+        skipped.push('投币');
+      } else {
+        await InteractiveService.addCoin(aid, 1, false, this.detail.authorMid);
+        this.coined = true;
+        this.coinGiven = Math.min(2, this.coinGiven + 1);
+        this.syncCoinText(1);
+        done.push('投币');
+      }
+      // 3) 收藏进默认收藏夹
+      if (this.favored) {
+        skipped.push('收藏');
+      } else {
+        const folders: Array<FavFolder> = await LibraryService.foldersOf(aid);
+        if (folders.length === 0) {
+          skipped.push('收藏（没有可用收藏夹）');
+        } else {
+          let target: FavFolder = folders[0];
+          for (let i = 0; i < folders.length; i++) {
+            if (folders[i].title.indexOf('默认') >= 0) {
+              target = folders[i];
+              break;
+            }
+          }
+          await LibraryService.favDeal(aid, target.id, 0);
+          target.contains = true;
+          target.count = target.count + 1;
+          this.favFolders = folders;
+          this.syncFavored();
+          done.push('收藏');
+        }
+      }
+      const parts: Array<string> = [];
+      if (done.length > 0) {
+        parts.push(`已${done.join('、')}`);
+      }
+      if (skipped.length > 0) {
+        parts.push(`${skipped.join('、')}已做过`);
+      }
+      this.toast(parts.length > 0 ? parts.join('；') : '三项都已经做过了');
+    } catch (err) {
+      const message: string = err instanceof Error ? err.message : '一键三连失败';
+      this.toast(done.length > 0 ? `已完成${done.join('、')}，${message}` : message);
+    } finally {
+      this.tripleBusy = false;
+    }
   }
 
   /** 加入稍后再看（在「我的 - 稍后再看」里查看） */
@@ -2598,16 +3678,9 @@ export struct VideoPage {
     }
   }
 
-  /** 弹幕可绘制的顶部安全边：常规播放时画布压在状态栏下面，弹幕要避开状态栏图标 */
+  /** 弹幕可绘制的顶部安全边（V2.2.3 补充）：显示区域一律从视频区顶部 0 向下延伸，不再让位状态栏 */
   private danmakuTopPad(): number {
-    if (this.fullscreen) {
-      return 0;
-    }
-    if (this.portraitMode) {
-      // 竖屏连播的画面盒本身已经从状态栏 + 顶栏下方开始，不再重复让位
-      return 0;
-    }
-    return Math.max(0, this.topInset);
+    return 0;
   }
 
   /**
@@ -2637,7 +3710,7 @@ export struct VideoPage {
    * 轨道高 = 区域高 / 轨道数，所以「轨道数 × 轨道高」正好等于用户选的显示区域高度。
    */
   private danmakuLayout(): DanmakuLayout {
-    const size: number = this.prefs.danmakuSize > 0 ? this.prefs.danmakuSize : 18;
+    const size: number = this.prefs.danmakuSize > 0 ? this.prefs.danmakuSize : PlayerPrefs.DANMAKU_SIZE_DEFAULT;
     // 单条弹幕的行高下限：字号 × 1.6（含上下留白），太小会上下贴字
     const baseLane: number = Math.max(18, Math.round(size * 1.6));
     let ratio: number = this.prefs.danmakuArea;
@@ -2660,12 +3733,18 @@ export struct VideoPage {
     layout.height = band;
     layout.lanes = lanes;
     layout.laneHeight = band / lanes;
+    // 诊断用（V2.1.7）：几何只在变化时打一行，便于对照「选了 25% 实际掉到 75%」
+    const sig: string = `${size}|${ratio}|${topPad}|${this.danmakuHeight}|${band}|${lanes}`;
+    if (sig !== this.danmakuLogSig) {
+      this.danmakuLogSig = sig;
+      console.info(`MuLiDanmaku layout size=${size} ratio=${ratio} topPad=${topPad} w=${this.danmakuWidth} h=${this.danmakuHeight} band=${band} lanes=${lanes} laneH=${layout.laneHeight} fs=${this.fullscreen} pm=${this.portraitMode}`);
+    }
     return layout;
   }
 
   /** 按轨道分配位置；轨道全被占就丢弃这一条（弹幕海的正常处理方式） */
   private spawnDanmaku(item: DanmakuItem, now: number): void {
-    if (this.danmakuActive.length >= DANMAKU_MAX_ACTIVE) {
+    if (this.danmakuActive.length >= DANMAKU_MAX_ACTIVE_CEILING) {
       return;
     }
     if (this.danmakuWidth <= 1 || this.danmakuHeight <= 1) {
@@ -2675,7 +3754,7 @@ export struct VideoPage {
     if (PlayerPrefs.hitKeyword(item.text, PlayerPrefs.keywords(this.prefs.filterDanmaku))) {
       return;
     }
-    const size: number = this.prefs.danmakuSize > 0 ? this.prefs.danmakuSize : 18;
+    const size: number = this.prefs.danmakuSize > 0 ? this.prefs.danmakuSize : PlayerPrefs.DANMAKU_SIZE_DEFAULT;
     const layout: DanmakuLayout = this.danmakuLayout();
     const lanes: number = layout.lanes;
     this.ensureDanmakuLanes(lanes);
@@ -2697,6 +3776,21 @@ export struct VideoPage {
           lane = i;
           break;
         }
+      }
+    }
+    // V2.2.3 补充：所有轨道都被占时，挑最早空出来的一条；只差一点（≤260ms）
+    // 就直接复用，避免密集片段里大量弹幕被白白丢掉（官方弹幕海也允许轻微重叠）
+    if (lane < 0) {
+      let bestLane: number = -1;
+      let bestFreeAt: number = now + DANMAKU_REUSE_WINDOW_MS + 1;
+      for (let i = 0; i < lanes; i++) {
+        if (this.danmakuLanes[i].freeAt < bestFreeAt) {
+          bestFreeAt = this.danmakuLanes[i].freeAt;
+          bestLane = i;
+        }
+      }
+      if (bestLane >= 0) {
+        lane = bestLane;
       }
     }
     if (lane < 0) {
@@ -2743,9 +3837,28 @@ export struct VideoPage {
       return;
     }
     const ctx: CanvasRenderingContext2D = this.danmakuCtx;
-    // onAreaChange 报的是 vp，但 Canvas 的绘制坐标是物理像素 px。
-    // 之前拿 vp 当 px 用，弹幕实际只在画布左侧 1/密度（约 1/3 屏宽）内走完全程，
-    // 看着就是「飘到左边一半就没了」。这里统一换算成 px：clearRect、x/y、字号都在同一坐标系。
+    /**
+     * 帧签名：暂停、弹幕关闭、画布尺寸没变的时候不重复重绘（V2.1.8）。
+     *
+     * 弹幕位置是按时间轴算的，暂停之后连续两帧的画面完全一样，此前仍然每 33ms 整块
+     * clearRect + 逐条 fillText。手机 SoC 上这块开销跟播放解码抢同一个线程，
+     * 播得越久越明显（用户反馈的「弹幕卡滞、画面发钝」）。签名相同就直接跳过。
+     */
+    const frameKey: string = `${this.prefs.danmakuOn ? 1 : 0}|${Math.round(this.danmakuNow())}|` +
+      `${this.danmakuActive.length}|${this.danmakuWidth}x${this.danmakuHeight}|` +
+      `${this.prefs.danmakuSize}|${this.prefs.danmakuOpacity}|${this.prefs.danmakuArea}`;
+    if (frameKey === this.danmakuFrameKey) {
+      return;
+    }
+    this.danmakuFrameKey = frameKey;
+    /**
+     * 画布上下文按 PX 单位构造（见 danmakuCtx 声明，V2.1.9）。
+     *
+     * CanvasRenderingContext2D 默认单位是 vp，而这里整套几何（清屏、x/y、measureText）都按
+     * 物理像素算；单位不对齐时 y 会被放大一个屏幕密度，弹幕带就整体往画面下方坠——
+     * 用户看到的就是「选 25%，弹幕却出现在 75% 那条线上」。显式指定 PX 之后三者同一坐标系。
+     */
+    // onAreaChange 报的是 vp，这里统一换算成 px：clearRect、x/y、measureText 都在同一坐标系。
     const ratio: number = this.danmakuPixelRatio();
     const canvasW: number = this.danmakuWidth * ratio;
     const canvasH: number = this.danmakuHeight * ratio;
@@ -2772,7 +3885,7 @@ export struct VideoPage {
     if (this.danmakuActive.length === 0) {
       return;
     }
-    const size: number = this.prefs.danmakuSize > 0 ? this.prefs.danmakuSize : 18;
+    const size: number = this.prefs.danmakuSize > 0 ? this.prefs.danmakuSize : PlayerPrefs.DANMAKU_SIZE_DEFAULT;
     // 轨道几何与 spawn 共用同一套算法：显示区域均分后行高、轨道数一起变，不再两处各算一遍
     const layout: DanmakuLayout = this.danmakuLayout();
     const laneHeight: number = layout.laneHeight;
@@ -2781,8 +3894,14 @@ export struct VideoPage {
     ctx.font = `${Math.round(size * ratio)}px sans-serif`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.lineWidth = Math.max(1.2, size / 10) * ratio;
-    ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+    /**
+     * 不再给弹幕文字描边（V2.1.6）。
+     *
+     * 之前每帧都先 strokeText（1.2~2.6px 半透明黑边）再 fillText，本意是「浅色弹幕压在亮画面上也看得清」，
+     * 实际在 30fps 逐帧重绘下，描边和填充的亚像素位置每帧都会挪一点：
+     * 看起来就是字发虚、带一圈脏阴影，笔画密的地方还会裂成一条条细纹。
+     * 现在的做法是只填一遍字，靠下面的 textShadow 做一次性轻微投影（只画一遍，不会抖）。
+     */
     const alive: Array<ActiveDanmaku> = [];
     for (let i = 0; i < this.danmakuActive.length; i++) {
       const bullet: ActiveDanmaku = this.danmakuActive[i];
@@ -2804,27 +3923,39 @@ export struct VideoPage {
        */
       const textW: number = bullet.width * ratio;
       const x: number = bullet.fixed ? 0 : canvasW - (canvasW + textW) * p;
-      const y: number = bullet.fromBottom
-        ? canvasH - (bullet.lane + 1) * laneHeight * ratio + 3 * ratio
-        : (layout.top + bullet.lane * laneHeight) * ratio + 3 * ratio;
+      /**
+       * 轨道号要夹在本次布局的轨道数内（V2.1.6）。
+       *
+       * 横竖屏切换 / 改显示区域后 lanes 会变少，而屏幕上还在飞的那些弹幕带的是旧轨道号；
+       * 不夹的话它们会按旧行高画到区域之外（最典型的是落到 75% 那条线上），
+       * 看上去就像「选了 25% 却只有一条线在显示」。
+       */
+      const lane: number = Math.max(0, Math.min(bullet.lane, layout.lanes - 1));
+      /**
+       * 所有弹幕（滚动 / 顶部固定 / 底部固定）都画在**用户选定的显示区域内**（V2.1.7）。
+       *
+       * 此前底部固定弹幕按整块画布底边定位（`canvasH - (lane+1)*laneHeight`），选了 25% 之后
+       * 它们就落在画布底部：第一条正好是 `canvasH - band` —— 看起来就是「选了 25%，弹幕却出现在
+       * 75% 那条线上」。底部固定弹幕的轨道号本来就是从轨道数组尾部往前分（见 spawnDanmaku），
+       * 所以直接按区域顶边 + 轨道号排下来，落到区域最下面几行即可。
+       */
+      const y: number = (layout.top + lane * laneHeight) * ratio + 3 * ratio;
       // 顶部 / 底部固定弹幕停留到尾巴时整条淡出（它不出画，不淡会「啪」地消失）
       let fade: number = 1;
       if (bullet.fixed && p > 0.82) {
         fade = Math.max(0, (1 - p) / 0.18);
       }
       ctx.globalAlpha = Math.max(0, Math.min(1, opacity * fade));
-      // 先描边再填充：浅色弹幕压在亮画面上也能看清
+      // 只填一遍：不再 strokeText 描边（描边在逐帧重绘时会抖成「阴影 + 裂纹」）
       if (bullet.fixed) {
         // 固定弹幕必须真居中：按文本中心对齐画布中线，不再依赖「画布宽 - 量出的文本宽」的估算
         // （之前偏右就是因为宽度估算与实际绘制宽度有差，误差全跑到了右边）
         ctx.textAlign = 'center';
         const centerX: number = canvasW / 2;
-        ctx.strokeText(bullet.text, centerX, y);
         ctx.fillStyle = bullet.color;
         ctx.fillText(bullet.text, centerX, y);
         ctx.textAlign = 'left';
       } else {
-        ctx.strokeText(bullet.text, x, y);
         ctx.fillStyle = bullet.color;
         ctx.fillText(bullet.text, x, y);
       }
@@ -2913,6 +4044,7 @@ export struct VideoPage {
   /** 换视频时清空评论，回到第一页 */
   private resetComments(): void {
     this.comments = [];
+    this.commentPinned = [];
     this.commentCursor = '';
     this.commentEnd = false;
     this.commentLoaded = false;
@@ -2924,16 +4056,16 @@ export struct VideoPage {
 
   // ---------------- 评论长按操作 ----------------
 
-  /** 长按某条评论：弹出底部操作面板（复制 / 分享 / 举报 / 删除或删隐） */
+  /** 长按某条评论：弹出底部操作面板（复制评论 / 分享评论 / 举报评论 / 删隐评论） */
   private openCommentSheet(item: VideoComment, isSub: boolean): void {
     this.sheetComment = item;
     this.sheetCommentIsSub = isSub;
     this.openSheet(SHEET_COMMENT);
   }
 
-  /** 自己的评论是「删除」，别人的是「删隐」（只对自己隐藏，本地记名单） */
+  /** 自己的评论是「删除评论」，别人的是「删隐评论」（只对自己隐藏，本地记名单） */
   private sheetDeleteLabel(): string {
-    return this.isMyComment() ? '删除回复' : '删隐回复';
+    return this.isMyComment() ? '删除评论' : '删隐评论';
   }
 
   private isMyComment(): boolean {
@@ -2956,6 +4088,207 @@ export struct VideoPage {
       console.warn(`MuLiVideo copy failed: ${String(err)}`);
       this.toast('复制失败');
     }
+  }
+
+  /** V2.1.9：打开自由复制面板，正文可选中，用户自己决定复制范围 */
+  private openFreeCopyComment(): void {
+    if (this.sheetComment.message.length === 0) {
+      this.toast('这条评论没有正文');
+      return;
+    }
+    this.openSheet(SHEET_COPY_COMMENT);
+  }
+
+  // ---------------- 评论配图预览（V2.1.8） ----------------
+
+  /** 点开某条评论里的某张图：整组图一起传给预览层，支持左右滑 */
+  private openPictureViewer(item: VideoComment, index: number): void {
+    if (item.pictures.length === 0) {
+      return;
+    }
+    const list: Array<CommentPicture> = [];
+    for (let i = 0; i < item.pictures.length; i++) {
+      list.push(item.pictures[i]);
+    }
+    this.viewerImages = list;
+    this.viewerIndex = Math.max(0, Math.min(index, list.length - 1));
+    this.viewerVisible = true;
+  }
+
+  private closePictureViewer(): void {
+    this.viewerVisible = false;
+  }
+
+  /**
+   * 点赞 / 取消点赞评论（顶层与楼中楼共用）。
+   *
+   * 先本地翻状态再发请求：点赞是个高频轻动作，等一个来回才变色会像「点了没反应」；
+   * 失败再原样回滚，并把服务端的原因提示出来。
+   */
+  private async toggleCommentLike(item: VideoComment, isSub: boolean): Promise<void> {
+    if (!AuthService.isLogin()) {
+      this.toast('登录后才能点赞');
+      return;
+    }
+    const next: boolean = !item.liked;
+    item.liked = next;
+    item.like = Math.max(0, item.like + (next ? 1 : -1));
+    this.commentLikeTick = this.commentLikeTick + 1;
+    if (isSub) {
+      this.subComments = this.subComments.slice();
+      // 楼中楼列表挂在带参 @Builder 里，只改 subComments 不一定能重建那一层；
+      // 顺带换掉 comments 的引用，让顶层的 ForEach 重新生成行，子回复才会跟着刷新。
+      this.comments = this.comments.slice();
+    } else {
+      this.comments = this.comments.slice();
+    }
+    try {
+      await CommentService.like(this.detail.aid, item.rpid, next);
+    } catch (err) {
+      item.liked = !next;
+      item.like = Math.max(0, item.like + (next ? -1 : 1));
+      this.commentLikeTick = this.commentLikeTick + 1;
+      if (isSub) {
+        this.subComments = this.subComments.slice();
+        this.comments = this.comments.slice();
+      } else {
+        this.comments = this.comments.slice();
+      }
+      this.toast(err instanceof Error ? err.message : '点赞失败');
+    }
+  }
+
+  /** 分享一条评论：文案 + 视频链接，和 b 站网页端「分享评论」的形态一致 */
+  private async shareComment(): Promise<void> {
+    const item: VideoComment = this.sheetComment;
+    if (item.message.length === 0 && item.rpid.length === 0) {
+      this.toast('这条评论没有可分享的内容');
+      return;
+    }
+    try {
+      const title: string = this.detail.title.length > 0 ? this.detail.title : '沐哩视频';
+      const link: string = this.detail.bvid.length > 0
+        ? `https://www.bilibili.com/video/${this.detail.bvid}` : '';
+      const content: string = `${item.name}：${item.message}${link.length > 0 ? ` ${link}` : ''}`;
+      const record: systemShare.SharedRecord = {
+        utd: uniformTypeDescriptor.UniformDataType.PLAIN_TEXT,
+        title: title,
+        content: content
+      };
+      const data: systemShare.SharedData = new systemShare.SharedData(record);
+      const controller: systemShare.ShareController = new systemShare.ShareController(data);
+      await controller.show(this.context(), {
+        previewMode: systemShare.SharePreviewMode.DEFAULT,
+        selectionMode: systemShare.SelectionMode.SINGLE
+      });
+    } catch (err) {
+      console.warn(`MuLiVideo share comment failed: ${String(err)}`);
+      this.toast('分享未完成');
+    }
+  }
+
+  // ---------------- 评论配图发送（V2.1.8） ----------------
+
+  /** 从相册选图（最多补到 9 张），选完立即逐张上传；上传期间发送按钮会挡一下 */
+  private async pickComposerPictures(): Promise<void> {
+    if (!AuthService.isLogin()) {
+      this.toast('登录后才能发表带图评论');
+      return;
+    }
+    const remain: number = COMMENT_PICTURE_MAX - this.composerPics.length;
+    if (remain <= 0) {
+      this.toast(`最多只能发 ${COMMENT_PICTURE_MAX} 张图`);
+      return;
+    }
+    try {
+      const options: photoAccessHelper.PhotoSelectOptions = new photoAccessHelper.PhotoSelectOptions();
+      options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+      options.maxSelectNumber = remain;
+      const picker: photoAccessHelper.PhotoViewPicker = new photoAccessHelper.PhotoViewPicker();
+      const result: photoAccessHelper.PhotoSelectResult = await picker.select(options);
+      if (result.photoUris.length === 0) {
+        return;
+      }
+      const added: Array<ComposerPicture> = [];
+      for (let i = 0; i < result.photoUris.length; i++) {
+        const pic: ComposerPicture = new ComposerPicture();
+        pic.uri = result.photoUris[i];
+        pic.uploading = true;
+        added.push(pic);
+      }
+      this.composerPics = this.composerPics.concat(added);
+      for (let i = 0; i < added.length; i++) {
+        this.uploadComposerPicture(added[i]);
+      }
+    } catch (err) {
+      console.warn(`MuLiVideo pick pictures failed: ${String(err)}`);
+      this.toast('选图未完成');
+    }
+  }
+
+  /** 单张图上传：结果写回同一个对象，再整体重赋数组触发刷新 */
+  private async uploadComposerPicture(pic: ComposerPicture): Promise<void> {
+    try {
+      const uploaded: CommentPicture = await CommentImageService.upload(pic.uri);
+      pic.url = uploaded.url;
+      pic.width = uploaded.width;
+      pic.height = uploaded.height;
+      pic.uploading = false;
+      pic.failed = false;
+    } catch (err) {
+      pic.uploading = false;
+      pic.failed = true;
+      const message: string = err instanceof Error ? err.message : '图片上传失败';
+      this.toast(message);
+    } finally {
+      this.composerPics = this.composerPics.slice();
+    }
+  }
+
+  /** 移除一张待发送的图（上传中的也允许移除，只是结果不再采用） */
+  private removeComposerPicture(index: number): void {
+    if (index < 0 || index >= this.composerPics.length) {
+      return;
+    }
+    const kept: Array<ComposerPicture> = [];
+    for (let i = 0; i < this.composerPics.length; i++) {
+      if (i !== index) {
+        kept.push(this.composerPics[i]);
+      }
+    }
+    this.composerPics = kept;
+  }
+
+  /** 待发送的图里还有没有在传 / 传失败的（挡住发送并给一句人话） */
+  private composerPicturesBlocked(): boolean {
+    for (let i = 0; i < this.composerPics.length; i++) {
+      if (this.composerPics[i].uploading) {
+        this.toast('图片还在上传，稍等一下');
+        return true;
+      }
+      if (this.composerPics[i].failed || this.composerPics[i].url.length === 0) {
+        this.toast('有图片没传上去，先删掉它再发');
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 把已上传的图整理成发送用的列表 */
+  private composerPicturePayload(): Array<CommentPicture> {
+    const out: Array<CommentPicture> = [];
+    for (let i = 0; i < this.composerPics.length; i++) {
+      const pic: ComposerPicture = this.composerPics[i];
+      if (pic.url.length === 0) {
+        continue;
+      }
+      const item: CommentPicture = new CommentPicture();
+      item.url = pic.url;
+      item.width = pic.width;
+      item.height = pic.height;
+      out.push(item);
+    }
+    return out;
   }
 
   /** 删除自己的评论 / 把别人的评论删隐（仅自己不可见） */
@@ -3110,10 +4443,15 @@ export struct VideoPage {
     this.composerTarget = target;
     this.composerText = '';
     this.composerPanel = '';
+    this.mentionSearchVisible = false;
+    this.mentionKeyword = '';
+    this.mentionUsers = [];
+    this.mentionTick++;
     this.composerVisible = true;
-    // 卡片是这一帧才创建的，等挂载后把焦点送进去，键盘才会随之弹出（defaultFocus 在动态浮层里不生效）
+    // 卡片是这一帧才创建的，等挂载后把空 StyledString 灌进富文本编辑器再送焦点，键盘才会随之弹出
     setTimeout(() => {
       try {
+        this.composerController.setStyledString(new StyledString(''));
         this.getUIContext().getFocusController().requestFocus(COMPOSER_INPUT_ID);
       } catch (err) {
         // 焦点申请失败不影响手动点输入框
@@ -3130,9 +4468,15 @@ export struct VideoPage {
     this.composerPanel = '';
     this.selStart = -1;
     this.selEnd = -1;
+    this.mentionSearchVisible = false;
+    this.mentionKeyword = '';
+    this.mentionUsers = [];
+    this.mentionTick++;
+    // 配图跟着输入卡一起清：下次发评论不该继承上一次没发出去的图
+    this.composerPics = [];
   }
 
-  /** 打开 / 收起输入框下方的工具面板（表情、@）；打开面板时先收键盘，面板才不会和键盘抢位置 */
+  /** 打开 / 收起输入框下方的表情面板；打开面板时先收键盘，面板才不会和键盘抢位置 */
   private toggleComposerPanel(panel: string): void {
     if (this.composerPanel === panel) {
       this.composerPanel = '';
@@ -3167,7 +4511,7 @@ export struct VideoPage {
     }
   }
 
-  /** 按光标位置插入片段（表情 / @），没有光标就追加到末尾 */
+  /** 按光标位置插入片段（表情），没有光标就追加到末尾 */
   private insertChunk(chunk: string): void {
     const text: string = this.composerText;
     const hasSel: boolean = this.selStart >= 0 && this.selStart <= text.length;
@@ -3176,26 +4520,137 @@ export struct VideoPage {
     this.composerText = text.substring(0, from) + chunk + text.substring(to);
     this.selStart = from + chunk.length;
     this.selEnd = this.selStart;
+    // 富文本编辑器：用 StyledString 全量替换，保持输入卡内容与编辑器一致
+    try {
+      const ms: MutableStyledString = new MutableStyledString(this.composerText);
+      this.composerController.setStyledString(ms);
+      this.composerController.setCaretOffset(this.selStart);
+    } catch (err) {
+      // 编辑器未挂载时忽略，文本状态 already 更新
+    }
   }
 
-  /** @ 面板候选：UP 主 + 当前已加载评论的作者，去重后取前 12 个 */
-  private mentionNames(): Array<string> {
-    const out: Array<string> = [];
-    const push = (name: string): void => {
-      if (name.length > 0 && out.indexOf(name) < 0 && out.length < 12) {
-        out.push(name);
-      }
-    };
-    push(this.detail.authorName);
-    for (let i = 0; i < this.comments.length; i++) {
-      push(this.comments[i].name);
+  // ---------------- V2.1.9 @ 搜索用户 ----------------
+
+  /** 编辑器内容同步到 composerText（setStyledString 不触发内容回调，需手动同步） */
+  private syncComposerText(): void {
+    try {
+      const styled: MutableStyledString = this.composerController.getStyledString();
+      this.composerText = styled ? styled.getString() : '';
+    } catch (err) {
+      // 编辑器未绑定控制器时忽略
     }
-    return out;
+  }
+
+  /** 文本变化后检测光标前的 @ 查询串，命中则弹出搜索框 */
+  private detectMentionTrigger(): void {
+    const text: string = this.composerText;
+    let caret: number = -1;
+    try {
+      caret = this.composerController.getCaretOffset();
+    } catch (err) {
+      caret = -1;
+    }
+    if (caret < 0) {
+      caret = text.length;
+    }
+    const before: string = text.substring(0, caret);
+    const at: number = before.lastIndexOf('@');
+    if (at < 0) {
+      this.mentionSearchVisible = false;
+      return;
+    }
+    const keyword: string = before.substring(at + 1);
+    // @ 后跟空白 / 换行，或超出 12 字，视作普通文本不弹搜索
+    if (keyword.length > 12 || /[\s\n]/.test(keyword)) {
+      this.mentionSearchVisible = false;
+      return;
+    }
+    this.mentionKeyword = keyword;
+    this.mentionSearchVisible = true;
+    this.searchMentionUsers(keyword);
+  }
+
+  /** 按关键词异步搜索用户；mentionTick 防过期结果覆盖新查询 */
+  private async searchMentionUsers(keyword: string): Promise<void> {
+    const tick: number = ++this.mentionTick;
+    this.mentionLoading = true;
+    try {
+      const batch: SearchBatch = await SearchService.search(SearchService.TYPE_USER, keyword, 1, '');
+      if (tick !== this.mentionTick) {
+        return;
+      }
+      this.mentionUsers = batch.users.slice(0, 8);
+    } catch (err) {
+      if (tick === this.mentionTick) {
+        this.mentionUsers = [];
+      }
+    } finally {
+      if (tick === this.mentionTick) {
+        this.mentionLoading = false;
+      }
+    }
+  }
+
+  /** 点选搜索结果：把 @用户名（带尾空格）以品牌粉色替换进编辑器，位置落在光标所在 @ 处 */
+  private pickMentionUser(user: SearchUser): void {
+    const name: string = user.uname.replace(/[\s\n]/g, '');
+    if (name.length === 0) {
+      return;
+    }
+    try {
+      let text: string = '';
+      let caret: number = 0;
+      const styled: MutableStyledString = this.composerController.getStyledString();
+      if (styled) {
+        text = styled.getString();
+        caret = this.composerController.getCaretOffset();
+        if (caret < 0) {
+          caret = text.length;
+        }
+      } else {
+        text = this.composerText;
+        caret = text.length;
+      }
+      const at: number = text.lastIndexOf('@', Math.max(0, caret));
+      if (at < 0) {
+        return;
+      }
+      const mentionText: string = `@${name} `;
+      const red: MutableStyledString = new MutableStyledString(mentionText, [{
+        start: 0,
+        length: mentionText.length,
+        styledKey: StyledStringKey.FONT,
+        styledValue: new TextStyle({ fontColor: $r('app.color.brand_primary') })
+      }]);
+      const ms: MutableStyledString = styled ?? new MutableStyledString(text);
+      ms.replaceStyledString(at, Math.max(0, caret - at), red);
+      this.composerController.setStyledString(ms);
+      this.composerText = ms.getString();
+      const next: number = at + mentionText.length;
+      this.composerController.setCaretOffset(next);
+      this.selStart = next;
+      this.selEnd = next;
+    } catch (err) {
+      // 编辑器异常时退回普通文本插入：替换光标前最后一个 @ 后的查询串
+      const caret: number = this.selStart >= 0 ? this.selStart : this.composerText.length;
+      const at: number = this.composerText.lastIndexOf('@', Math.max(0, caret));
+      if (at >= 0) {
+        this.composerText = this.composerText.substring(0, at) + `@${user.uname} ` +
+          this.composerText.substring(Math.min(this.composerText.length, caret));
+      }
+    }
+    this.mentionSearchVisible = false;
+    this.mentionUsers = [];
   }
 
   private async sendComment(): Promise<void> {
     const text: string = this.composerText.trim();
-    if (text.length === 0) {
+    if (this.composerPics.length > 0 && this.composerPicturesBlocked()) {
+      return;
+    }
+    const pictures: Array<CommentPicture> = this.composerPicturePayload();
+    if (text.length === 0 && pictures.length === 0) {
       this.toast('先说点什么吧');
       return;
     }
@@ -3204,23 +4659,24 @@ export struct VideoPage {
     }
     this.composerSending = true;
     try {
-      await CommentService.post(this.detail.aid, text, this.composerRoot, this.composerParent);
+      await CommentService.post(this.detail.aid, text, this.composerRoot, this.composerParent, pictures);
       const isReply: boolean = this.composerRoot.length > 0;
+      const rootRpid: string = this.composerRoot;
+      const parentRpid: string = this.composerParent;
+      const targetName: string = this.composerTarget;
       this.closeComposer();
       this.toast(isReply ? '回复已发布' : '评论已发布');
+      /**
+       * V2.1.8：发布成功后直接把这条插进列表，**不再整页 refresh**。
+       *
+       * 服务端的评论列表有缓存 / 审核延迟，刚发的回复经常要几秒才出现在 reply/reply 里；
+       * 原先「回复完立刻 refreshSub」会把列表换回没有新回复的旧数据，看起来就是「回复后不显示」。
+       * 现在先本地落一条（rpid 用 local_ 前缀，仅本次会话有效），下次手动刷新时自然被服务端数据替换。
+       */
       if (isReply) {
-        const rpid: string = this.composerRoot;
-        this.refreshSub();
-        // 回复数 +1，让「共 N 条回复」立刻变化
-        for (let i = 0; i < this.comments.length; i++) {
-          if (this.comments[i].rpid === rpid) {
-            this.comments[i].rcount = this.comments[i].rcount + 1;
-          }
-        }
-        this.comments = this.comments.slice();
+        this.appendLocalReply(text, pictures, rootRpid, parentRpid, targetName);
       } else {
-        this.resetComments();
-        this.loadComments(true);
+        this.appendLocalComment(text, pictures);
       }
     } catch (err) {
       this.toast(err instanceof Error ? err.message : '发布失败');
@@ -3229,31 +4685,102 @@ export struct VideoPage {
     }
   }
 
+  /** 本地构造「我」的一条评论（发布成功后的即时展示用） */
+  private buildLocalComment(text: string, pictures: Array<CommentPicture>): VideoComment {
+    const me: UserProfile = AuthService.current();
+    const item: VideoComment = new VideoComment();
+    item.rpid = `local_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+    item.mid = me.mid;
+    item.name = me.name.length > 0 ? me.name : '我';
+    item.face = me.face;
+    item.level = me.level;
+    item.message = text;
+    item.ctime = Math.floor(Date.now() / 1000);
+    item.pictures = pictures;
+    item.fromUp = me.mid > 0 && me.mid === this.detail.authorMid;
+    item.liked = false;
+    return item;
+  }
+
+  /** 顶层评论即时插入：放在置顶之后、普通列表之前 */
+  private appendLocalComment(text: string, pictures: Array<CommentPicture>): void {
+    const item: VideoComment = this.buildLocalComment(text, pictures);
+    const list: Array<VideoComment> = this.comments.slice();
+    let at: number = 0;
+    while (at < list.length) {
+      const current: VideoComment = list[at];
+      const pinnedTop: boolean = current.isUpTop ||
+        (this.pinnedComment !== null && current.rpid === this.pinnedComment.rpid);
+      if (!pinnedTop) {
+        break;
+      }
+      at++;
+    }
+    list.splice(at, 0, item);
+    this.comments = list;
+    this.commentTotal = this.commentTotal + 1;
+    this.commentLoaded = true;
+    this.scrollToComment(item.rpid);
+  }
+
+  /** 楼中楼回复即时插入：挂在被回复的那条下面，回复数与总数同步 +1 */
+  private appendLocalReply(text: string, pictures: Array<CommentPicture>, rootRpid: string,
+    parentRpid: string, targetName: string): void {
+    if (this.subRoot !== rootRpid) {
+      // 用户发完已经收起 / 切了楼层：不硬塞，下次展开时服务端会带出来
+      return;
+    }
+    const item: VideoComment = this.buildLocalComment(text, pictures);
+    item.parentRpid = parentRpid.length > 0 ? parentRpid : rootRpid;
+    item.replyToName = targetName;
+    const list: Array<VideoComment> = this.subComments.slice();
+    list.push(item);
+    this.subComments = list;
+    this.subTotal = this.subTotal + 1;
+    this.subEnd = false;
+    for (let i = 0; i < this.comments.length; i++) {
+      if (this.comments[i].rpid === rootRpid) {
+        this.comments[i].rcount = this.comments[i].rcount + 1;
+      }
+    }
+    this.comments = this.comments.slice();
+  }
+
   /** 载入评论：reset = true 从第一页重来，否则续接游标 */
   /**
    * 把消息定位到的那条评论贴回列表首位（V2.1.6）。
    *
    * 已存在就把它挪到最前（而不是复制一份），不存在才插入。
    */
+  /**
+   * 把置顶评论贴回列表首位（V2.1.7）。
+   *
+   * 排序只影响普通评论；UP 置顶始终在最前，且和分页、定位评论互不重复。
+   * 优先级：消息定位评论 > UP 置顶 > 普通列表。
+   */
   private withPinned(list: Array<VideoComment>): Array<VideoComment> {
-    const pinned: VideoComment | null = this.pinnedComment;
-    if (pinned === null) {
-      return list;
-    }
     const out: Array<VideoComment> = [];
-    let found: boolean = false;
-    for (let i = 0; i < list.length; i++) {
-      if (list[i].rpid === pinned.rpid) {
-        if (!found) {
-          out.push(list[i]);
-          found = true;
-        }
+    const seen: Map<string, boolean> = new Map<string, boolean>();
+    const pinned: VideoComment | null = this.pinnedComment;
+    if (pinned !== null && pinned.rpid.length > 0 && !seen.has(pinned.rpid)) {
+      seen.set(pinned.rpid, true);
+      out.push(pinned);
+    }
+    for (let i = 0; i < this.commentPinned.length; i++) {
+      const top: VideoComment = this.commentPinned[i];
+      if (top.rpid.length === 0 || seen.has(top.rpid)) {
         continue;
       }
-      out.push(list[i]);
+      seen.set(top.rpid, true);
+      out.push(top);
     }
-    if (!found) {
-      out.unshift(pinned);
+    for (let i = 0; i < list.length; i++) {
+      const item: VideoComment = list[i];
+      if (item.rpid.length === 0 || seen.has(item.rpid)) {
+        continue;
+      }
+      seen.set(item.rpid, true);
+      out.push(item);
     }
     return out;
   }
@@ -3272,6 +4799,14 @@ export struct VideoPage {
         this.detail.aid, this.commentSort, reset ? '' : this.commentCursor);
       const items: Array<VideoComment> = this.filterHidden(
         CommentService.markUpper(feed.items, this.detail.authorMid));
+      const pinnedItems: Array<VideoComment> = this.filterHidden(
+        CommentService.markUpper(feed.pinned, this.detail.authorMid));
+      if (reset) {
+        this.commentPinned = pinnedItems;
+      } else if (this.commentPinned.length === 0 && pinnedItems.length > 0) {
+        // 首页请求失败后再翻页时也能补上置顶
+        this.commentPinned = pinnedItems;
+      }
       if (feed.total > 0) {
         this.commentTotal = feed.total;
       }
@@ -3372,6 +4907,7 @@ export struct VideoPage {
 
   private onSurfaceReady(): void {
     const surfaceId: string = this.xController.getXComponentSurfaceId();
+    console.info(`MuLiVideo surface ready tail=${surfaceId.length > 6 ? surfaceId.slice(-6) : surfaceId} page=${this.pipPageId}`);
     if (surfaceId.length === 0) {
       this.waitForSurface();
       return;
@@ -3396,7 +4932,16 @@ export struct VideoPage {
   }
 
   private async togglePlay(): Promise<void> {
+    if (this.playerLocked) {
+      return;
+    }
     if (this.playError.length === 0) {
+      // V2.1.9：记录用户主动暂停意图，供所有自动续播路径判断是否该保持暂停
+      this.setUserPaused(this.player.isPlaying);
+      // V2.2.3：手动起播模式下，用户点了播放 / 双击播放，等待态立刻结束（不等 playing 回调）
+      if (!this.player.isPlaying) {
+        this.manualPending = false;
+      }
       await this.player.toggle();
       this.showControls();
     }
@@ -3409,13 +4954,21 @@ export struct VideoPage {
 
   /** 控制条：显示并重置自动隐藏计时。手势 / 点按都会调用 */
   private showControls(): void {
+    if (this.playerLocked) {
+      this.controlsVisible = false;
+      return;
+    }
     this.controlsVisible = true;
     if (this.controlTimer !== -1) {
       clearTimeout(this.controlTimer);
     }
     this.controlTimer = setTimeout(() => {
       // 拖动 / 长按 / 滑动中不隐藏
-      if (!this.dragging && this.gestureMode.length === 0 && !this.holdSpeedActive) {
+      // V2.2.3：非自动播放模式下，等用户点播放（manualPending）和暂停态都保持控制条可见 ——
+      // 否则左侧的播放 / 暂停按钮刚露一下就收走，用户想手动起播还得先点一下屏幕。
+      const manualHold: boolean = !this.autoAllowed && this.started && this.playError.length === 0
+        && (this.manualPending || !this.playing);
+      if (!this.dragging && this.gestureMode.length === 0 && !this.holdSpeedActive && !manualHold) {
         this.controlsVisible = false;
       }
       this.controlTimer = -1;
@@ -3423,6 +4976,9 @@ export struct VideoPage {
   }
 
   private toggleControls(): void {
+    if (this.playerLocked) {
+      return;
+    }
     if (this.controlsVisible) {
       if (this.controlTimer !== -1) {
         clearTimeout(this.controlTimer);
@@ -3446,8 +5002,47 @@ export struct VideoPage {
     }, HUD_HIDE_MS);
   }
 
+  /** V2.2.3 补充：切换全屏锁定。锁定时隐藏控制条、屏蔽手势；只留锁定图标用于解锁 */
+  private togglePlayerLock(): void {
+    this.playerLocked = !this.playerLocked;
+    if (this.playerLocked) {
+      if (this.controlTimer !== -1) {
+        clearTimeout(this.controlTimer);
+        this.controlTimer = -1;
+      }
+      this.controlsVisible = false;
+    } else {
+      this.showControls();
+    }
+  }
+
+  /** V2.2.3 补充：全屏锁定按钮（按设置里的「全屏模式锁定位置」贴左 / 右侧居中） */
+  @Builder
+  fullscreenLockButton() {
+    if (this.fullscreen && (this.controlsVisible || this.playerLocked)) {
+      Row() {
+        SymbolGlyph(this.playerLocked ? $r('sys.symbol.lock_fill') : $r('sys.symbol.lock_open'))
+          .fontSize(18)
+          .fontColor([$r('app.color.text_on_media')])
+      }
+      .width(36)
+      .height(36)
+      .justifyContent(FlexAlign.Center)
+      .backgroundColor($r('app.color.scrim'))
+      .borderRadius(18)
+      .position({
+        x: this.prefs.lockPos === 1 ? this.surfaceWidth - 48 : 12,
+        y: Math.max(0, this.surfaceHeight / 2 - 18)
+      })
+      .onClick(() => {
+        this.togglePlayerLock();
+      })
+    }
+  }
+
   private async enterFullscreen(): Promise<void> {
     this.fullscreen = true;
+    this.playerLocked = false;
     try {
       const win: window.Window = await window.getLastWindow(this.context());
       await win.setPreferredOrientation(window.Orientation.LANDSCAPE);
@@ -3476,6 +5071,7 @@ export struct VideoPage {
       return;
     }
     this.fullscreen = false;
+    this.playerLocked = false;
     const backToPortrait: boolean = this.fullscreenFromPortrait;
     this.fullscreenFromPortrait = false;
     try {
@@ -3498,12 +5094,19 @@ export struct VideoPage {
   }
 
   /**
-   * 横屏 / 竖屏连播里按返回：不退回普通播放页，直接把画面交给系统画中画小窗。
+   * 横屏（普通播放页）/ 横屏全屏里按返回：**一步到位**——起画中画小窗，同时把本页退掉，
+   * 小窗和播放器交给 PiPHost 接着放（用户自己拖掉小窗即结束）。
    *
    * 小窗刚被用户关掉时（pipSuppressed）这一次返回必须真的退出，
    * 否则「返回 → 起小窗 → 关小窗 → 返回」会一直打转，退不出播放页。
    */
   private backToPiP(): void {
+    // 小窗已经在放：直接退页，窗口由 PiPHost 接着托管
+    if (this.pipActive || this.pipStarting) {
+      this.pipSuppressed = false;
+      this.popAfterPiP(6);
+      return;
+    }
     if (this.pipSuppressed) {
       this.pipSuppressed = false;
       if (this.fullscreen) {
@@ -3513,29 +5116,123 @@ export struct VideoPage {
       if (this.portraitMode) {
         this.portraitMode = false;
         this.syncCanvasSize();
+        return;
       }
+      // V2.2.3：普通播放页（横屏）里小窗被用户关掉过，这一次返回就是真的退出，不再反复起窗
+      this.leaveNormally();
       return;
     }
     this.enterPiP();
+    // 等窗口真正起来再退页：起窗只要几百毫秒，失败就留在本页，别把播放一起关掉
+    this.popAfterPiP(10);
   }
 
-  private onBack(): void {
-    if (this.fullscreen) {
+  /** 不保留小窗、直接离开播放页：先停声再出栈 */
+  private leaveNormally(): void {
+    this.pauseForLeave();
+    if (this.pathStack !== undefined) {
+      this.pathStack.pop();
+    }
+  }
+
+  /** 横屏（普通播放页）按返回：小窗可用就起小窗再退到上一页（推荐页），否则照旧直接退出 */
+  private backFromNormalPage(): void {
+    if (this.pipEnabled && PiPWindow.isPiPEnabled() && this.videoParam.bvid.length > 0) {
       this.backToPiP();
       return;
     }
-    if (this.portraitMode) {
-      // 设置面板开着时，返回键先收面板，再按一次才退连播
-      if (this.sheetVisible && this.sheetKind === SHEET_SETTINGS) {
-        this.closeSheet();
-        return;
-      }
-      this.backToPiP();
+    this.leaveNormally();
+  }
+
+  /**
+   * 竖屏连播按返回（V2.2.3）：只退一级 —— 回到这条视频的「横屏」即普通播放页（16:9 常规排版），
+   * 不退出页面、不起小窗；到了普通播放页再按返回才 backFromNormalPage() → 小窗 + 回推荐页。
+   */
+  private exitPortraitToNormal(): void {
+    this.portraitMode = false;
+    this.resetPortraitSwitchState();
+    setTimeout(() => {
+      this.syncCanvasSize();
+    }, 60);
+    this.showControls();
+  }
+
+  /** 等到小窗真的起来再退本页；起窗失败则原地不动 */
+  private popAfterPiP(tries: number): void {
+    if (this.pipStarting && tries > 0) {
+      setTimeout(() => {
+        this.popAfterPiP(tries - 1);
+      }, 150);
+      return;
+    }
+    if (!this.pipActive) {
       return;
     }
     if (this.pathStack !== undefined) {
       this.pathStack.pop();
     }
+  }
+
+  private onBack(): void {
+    if (this.fullscreen) {
+      // V2.2.3：全屏返回只退一级 —— 回到进入全屏前的普通播放页 / 竖屏连播，
+      // 再按返回才走后续的「竖屏 → 普通页 → 小窗 + 推荐页」层次
+      this.restorePortrait();
+      return;
+    }
+    if (this.portraitMode) {
+      // 设置面板开着时，返回键先收面板，再按一次才回到横屏（普通播放页）
+      if (this.sheetVisible && this.sheetKind === SHEET_SETTINGS) {
+        this.closeSheet();
+        return;
+      }
+      // V2.2.3：竖屏模式的返回只退一级 —— 回到这条视频的横屏（普通播放页），不退出页面、不起小窗；
+      // 到了横屏再按返回才走 backFromNormalPage()：退出到推荐页并打开小窗。
+      this.exitPortraitToNormal();
+      return;
+    }
+    // V2.2.3：横屏（普通播放页）返回 = 退出到推荐页并打开小窗（小窗不可用时仍直接退出）
+    this.backFromNormalPage();
+  }
+
+  /** 离开播放页（回上一级）时立刻停声，别等页面销毁或兜底看门狗 */
+  private pauseForLeave(): void {
+    this.leavingPage = true;
+    this.pageVisible = false;
+    this.hiddenAtMs = Date.now();
+    this.clearHiddenWatchdog();
+    this.stopDanmakuLoop();
+    // 小窗已经在放：这是「带着小窗退页」，播放器要交给 PiPHost 继续放，不能停
+    if (this.pipActive || this.pipStarting) {
+      return;
+    }
+    this.player.pause();
+    this.disarmPiPAutoStart();
+    this.stopBackgroundTask();
+  }
+
+  /** 竖屏偏好设置「减推视频」（V2.2.3 二次补充）：记录到首页减推列表并广播刷新，移出下方相关推荐 */
+  private reduceCurrentVideo(): void {
+    const bvid: string = this.videoParam.bvid;
+    if (bvid.length === 0) {
+      this.toast('暂无减推目标');
+      return;
+    }
+    const raw: string = AppStorage.get<string>('muli_reducedVideos') ?? '';
+    const all: Array<string> = raw.length > 0 ? raw.split(',') : [];
+    if (all.indexOf(bvid) < 0) {
+      all.push(bvid);
+      AppStorage.setOrCreate('muli_reducedVideos', all.join(','));
+    }
+    AppStorage.setOrCreate('muli_reducedTick', (AppStorage.get<number>('muli_reducedTick') ?? 0) + 1);
+    const rest: Array<VideoCard> = [];
+    for (let i = 0; i < this.recommendList.length; i++) {
+      if (this.recommendList[i].bvid !== bvid) {
+        rest.push(this.recommendList[i]);
+      }
+    }
+    this.recommendList = rest;
+    this.toast('已减少这类推荐');
   }
 
   /** 竖屏顶部「分享」：调起系统分享面板，把标题 + b 站链接作为纯文本分享出去 */
@@ -3590,6 +5287,13 @@ export struct VideoPage {
       }
       return 'center';
     }
+    // 全屏锁定图标所在的那条边留 52vp 不接亮度 / 音量手势，避免拖到图标时误触发（V2.2.3 补充）
+    if (this.fullscreen) {
+      const lockEdge: number = 52;
+      if (this.prefs.lockPos === 1 ? localX > this.surfaceWidth - lockEdge : localX < lockEdge) {
+        return 'center';
+      }
+    }
     // 其它模式（普通竖屏 / 全屏）保持原判定：左 35% 亮度 / 右 35% 音量，中间盲区。
     const bound: number = this.surfaceWidth * SIDE_ZONE_RATIO;
     if (localX < bound) {
@@ -3603,7 +5307,7 @@ export struct VideoPage {
 
   private async onVerticalStart(event: GestureEvent): Promise<void> {
     // 切换动画进行中忽略新手势，避免动画未完又叠加位移
-    if (!this.prefs.quickGestures || this.portraitSwitching) {
+    if (!this.prefs.quickGestures || this.portraitSwitching || this.playerLocked) {
       return;
     }
     const zone: string = this.gestureZone(event);
@@ -3740,7 +5444,7 @@ export struct VideoPage {
    * 位移基准是「画面盒高度」而不是整屏：滑到底时目标封面正好落进画面盒，
    * 这时把位移归零、换成新视频就行，不需要再反向滑一遍，也不会整屏闪一张封面。
    */
-  private async runPortraitSwitch(direction: number): Promise<void> {
+  private async runPortraitSwitch(direction: number, auto: boolean = false): Promise<void> {
     if (this.portraitSwitching) {
       return;
     }
@@ -3755,12 +5459,20 @@ export struct VideoPage {
     this.player.pause();
 
     // 2) 当前画面滑出画面盒（目标封面正好滑进来）
+    // V2.2.2 补充：要前进回刚才那条时，滑出期间先亮出它的封面（applyPrevPortrait 清过 next cover）
+    if (direction < 0 && this.portraitForward.length > 0 &&
+      Date.now() - this.portraitEnterAt <= PORTRAIT_FORWARD_TTL_MS) {
+      const forwardCover: string = this.portraitForward[this.portraitForward.length - 1].cover;
+      if (forwardCover.length > 0) {
+        this.portraitNextCover = forwardCover;
+      }
+    }
     await this.animatePortraitY(direction < 0 ? -h : h, PORTRAIT_SLIDE_OUT_MS);
 
     // 3) 换源（画面盒里此刻露的是目标视频的封面，不是黑屏）
     let switched: boolean = false;
     if (direction < 0) {
-      switched = await this.applyNextPortrait(before);
+      switched = await this.applyNextPortrait(before, auto);
     } else {
       switched = await this.applyPrevPortrait();
     }
@@ -3789,10 +5501,39 @@ export struct VideoPage {
   }
 
   /** 上滑切到下一条：优先用预取结果，没有就现场随机取一条 */
-  private async applyNextPortrait(before: PortraitEntry): Promise<boolean> {
-    const prefetched: PortraitPrefetch | null = this.portraitPrefetch;
+  private async applyNextPortrait(before: PortraitEntry, auto: boolean = false): Promise<boolean> {
+    /**
+     * V2.2.2 补充：前进历史优先。
+     *
+     * 旧逻辑上滑只认「预取的新一条」：A→B→C 下滑回 B 后，预取在回退时被作废，
+     * 再上滑只能现场抽新视频（D）——用户看到的 B 被跳过去了。
+     * 现在：回退时把被退掉的视频压入前进栈；5 秒内再上滑就弹栈回到它。
+     */
+    if (!auto && this.portraitForward.length > 0 &&
+      Date.now() - this.portraitEnterAt <= PORTRAIT_FORWARD_TTL_MS) {
+      const target: PortraitEntry | undefined = this.portraitForward.pop();
+      if (target !== undefined && target.param.bvid.length > 0 && target.param.bvid !== before.param.bvid) {
+        this.portraitPrefetch = null;
+        this.portraitPrefetchBvid = '';
+        this.portraitNextCover = target.cover;
+        this.portraitHistory.push(before);
+        this.portraitPrevCover = before.cover;
+        this.videoParam = new VideoOpenParam(target.param.bvid, target.param.aid, target.param.cid);
+        await this.loadDetail(null, true);
+        return this.videoParam.bvid === target.param.bvid && this.detail.bvid.length > 0 &&
+          this.playError.length === 0;
+      }
+    }
+    // 自动连播 / 前进历史已过期：之后上滑一律取新视频
+    this.portraitForward = [];
+    let prefetched: PortraitPrefetch | null = this.portraitPrefetch;
     this.portraitPrefetch = null;
     this.portraitPrefetchBvid = '';
+    // V2.1.9 合集循环：手动上滑(auto=false)要跳出合集进新视频，
+    // 但预热里备的是合集下一集——作废它，走现场随机的新视频。
+    if (!auto && this.prefs.portraitPlayMode === 3 && prefetched !== null && prefetched.kind === 'season') {
+      prefetched = null;
+    }
     // 注意：这里不清 portraitNextCover —— 换源期间画面盒里正显示着这张封面，清了会闪黑
     if (prefetched !== null) {
       this.portraitHistory.push(before);
@@ -3821,13 +5562,18 @@ export struct VideoPage {
     if (entry === undefined || entry.param.bvid.length === 0) {
       return false;
     }
+    // V2.2.2 补充：被回退掉的当前视频压入前进栈——短时间内再上滑要回到它，而不是抽新的
+    if (this.videoParam.bvid.length > 0 && this.videoParam.bvid !== entry.param.bvid) {
+      this.portraitForward.push(new PortraitEntry(
+        new VideoOpenParam(this.videoParam.bvid, this.videoParam.aid, this.videoParam.cid), this.detail.cover));
+    }
     // 预热的是「随机下一条」，回退后已经不成立了，直接作废
     this.portraitPrefetch = null;
     this.portraitPrefetchBvid = '';
     this.portraitNextCover = '';
     // portraitPrevCover 留给切换动画当预览，切完由 runPortraitSwitch 重置为新的历史栈顶
     this.videoParam = entry.param;
-    await this.loadDetail();
+    await this.loadDetail(null, true);
     return this.videoParam.bvid === entry.param.bvid && this.playError.length === 0;
   }
 
@@ -3844,29 +5590,62 @@ export struct VideoPage {
     if (this.portraitPrefetching || this.portraitPrefetch !== null) {
       return;
     }
+    const pmode: number = this.prefs.portraitPlayMode;
+    // V2.1.9：合集连播(2)/合集循环(3)优先取合集的下一集；其余（含默认随机连播1）走信息流随机。
+    let seasonEp: SeasonEpisode | null = null;
+    if ((pmode === 2 || pmode === 3) && this.detail.season !== null) {
+      const eps: Array<SeasonEpisode> = this.detail.season.episodes;
+      const idx: number = this.detail.season.indexOf(this.videoParam.bvid);
+      if (eps.length > 1 && idx >= 0) {
+        if (idx + 1 < eps.length) {
+          seasonEp = eps[idx + 1];
+        } else if (pmode === 3) {
+          // 合集循环：末集之后回到第 0 集（用户手动上滑跳过合集，走 applyNextPortrait 的 breakout）
+          seasonEp = eps[0];
+        }
+        // 合集连播在末集：seasonEp 保持 null → 落到随机新视频，即「播完后自动进入下一个新视频」
+      }
+    }
     this.portraitPrefetching = true;
     try {
-      // 竖屏是刷视频的场景：下一条从首页信息流里随机挑（什么分区都可能），
-      // 不再跟着当前视频找相似——那样会越刷越窄，和「竖屏连播」的预期相反
-      const cards: Array<VideoCard> = await RecommendService.feedPool(20);
-      const blocked: Array<string> = PlayerPrefs.keywords(this.prefs.filterRecommend);
-      const pool: Array<VideoCard> = [];
-      for (let i = 0; i < cards.length; i++) {
-        if (cards[i].bvid.length > 0 && cards[i].bvid !== this.videoParam.bvid &&
-          !PlayerPrefs.hitKeyword(cards[i].title, blocked)) {
-          pool.push(cards[i]);
+      let bvid: string = '';
+      let aid: number = 0;
+      let cid: number = 0;
+      let kind: string = 'random';
+      if (seasonEp !== null) {
+        bvid = seasonEp.bvid;
+        aid = seasonEp.aid;
+        cid = seasonEp.cid;
+        kind = 'season';
+      } else {
+        // 竖屏是刷视频的场景：下一条从首页信息流里随机挑（什么分区都可能），
+        // 不再跟着当前视频找相似——那样会越刷越窄，和「竖屏连播」的预期相反
+        const cards: Array<VideoCard> = await RecommendService.feedPool(20);
+        const blocked: Array<string> = PlayerPrefs.keywords(this.prefs.filterRecommend);
+        const pool: Array<VideoCard> = [];
+        for (let i = 0; i < cards.length; i++) {
+          if (cards[i].bvid.length > 0 && cards[i].bvid !== this.videoParam.bvid &&
+            !PlayerPrefs.hitKeyword(cards[i].title, blocked)) {
+            pool.push(cards[i]);
+          }
         }
+        const picked: VideoCard | null = pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : null;
+        if (picked === null) {
+          return;
+        }
+        bvid = picked.bvid;
+        aid = picked.aid;
+        cid = picked.cid;
       }
-      const picked: VideoCard | null = pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : null;
-      if (picked === null) {
+      if (bvid.length === 0) {
         return;
       }
-      const info: VideoDetail = await VideoService.detail(picked.bvid, picked.aid);
+      const info: VideoDetail = await VideoService.detail(bvid, aid);
       if (info.bvid.length === 0) {
         return;
       }
-      const cid: number = info.cid > 0 ? info.cid : picked.cid;
-      const source: PlaySource = await VideoService.playSource(info.bvid, cid, info.aid, this.prefs.quality);
+      const useCid: number = cid > 0 ? cid : info.cid;
+      const source: PlaySource = await VideoService.playSource(info.bvid, useCid, info.aid, this.prefs.quality);
       if (source.url.length === 0) {
         return;
       }
@@ -3874,9 +5653,13 @@ export struct VideoPage {
       if (!this.portraitMode || this.fullscreen || this.portraitPrefetch !== null) {
         return;
       }
-      this.portraitPrefetch = new PortraitPrefetch(new VideoOpenParam(info.bvid, info.aid, cid), info, source);
+      const target: PortraitPrefetch = new PortraitPrefetch(
+        new VideoOpenParam(info.bvid, info.aid, useCid), info, source);
+      target.kind = kind;
+      this.portraitPrefetch = target;
       this.portraitPrefetchBvid = info.bvid;
-      this.portraitNextCover = info.cover;
+      this.portraitNextCover = info.cover.length > 0 ? info.cover
+        : (seasonEp !== null ? seasonEp.cover : '');
     } catch (err) {
       console.warn(`MuLiVideo prefetch ignored: ${String(err)}`);
     } finally {
@@ -3895,6 +5678,8 @@ export struct VideoPage {
     this.portraitPrefetchBvid = '';
     this.portraitPrefetching = false;
     this.portraitHistory = [];
+    this.portraitForward = [];
+    this.portraitEnterAt = 0;
     this.portraitNextCover = '';
     this.portraitPrevCover = '';
   }
@@ -3916,12 +5701,12 @@ export struct VideoPage {
 
   /** 左右滑动：每 60vp 一档 5s，松手（离开屏幕）才真正跳转 */
   private onSeekStart(): void {
-    if (!this.prefs.quickGestures) {
+    if (!this.prefs.quickGestures || this.playerLocked) {
       return;
     }
     this.gestureMode = 'seek';
-    this.seekBaseMs = this.positionMs;
-    this.seekPreviewMs = this.positionMs;
+    this.seekBaseMs = this.positionRawMs;
+    this.seekPreviewMs = this.positionRawMs;
     this.seekSteps = 0;
     this.showControls();
   }
@@ -3947,6 +5732,7 @@ export struct VideoPage {
       if (this.seekSteps !== 0) {
         this.player.seek(this.seekPreviewMs);
         this.positionMs = this.seekPreviewMs;
+      this.positionRawMs = this.seekPreviewMs;
       }
       this.showControls();
     }
@@ -3955,7 +5741,7 @@ export struct VideoPage {
 
   /** 长按：用设置里的默认倍速播放，松手恢复原倍速 */
   private onHoldSpeed(): void {
-    if (!this.prefs.quickGestures || !this.started) {
+    if (!this.prefs.quickGestures || !this.started || this.playerLocked) {
       return;
     }
     if (!this.holdSpeedActive) {
@@ -3975,23 +5761,35 @@ export struct VideoPage {
   // ---------------- 播放模式：循环 / 随机连播 / 停止推荐 ----------------
 
   private onPlayCompleted(): void {
-    // 三种播放模式在竖屏 / 横屏下行为一致（V2.1.0）：
-    // 0 单集循环 → 从头再放；1 随机连播 → 横屏压栈下一条 / 竖屏滑下一条；2 停止推荐 → 黑屏只留推荐。
+    // V2.1.9：竖屏 / 横屏播放模式各自独立（横屏保持原状）。
+    // 竖屏：0 单集循环；1 随机连播（默认，菜单不显示）；2 合集连播；3 合集循环。
+    // 合集连播/循环的下一条由 prefetchNextPortrait 按模式预取（末集进新视频或回到第 0 集）。
+    if (this.portraitMode) {
+      const pmode: number = this.prefs.portraitPlayMode;
+      if (pmode === 0) {
+        this.playEnded = false;
+        // 用串行的「从头重播」而不是 seek(0)+play()：completed 终态下两者会抢时序，进度回不到 0
+        this.player.replay();
+        this.showHud('单集循环');
+        return;
+      }
+      // 随机连播 / 合集连播 / 合集循环：都按预取好的下一条滑过去。
+      // auto=true 让合集循环在「播完自动」时按合集走；手动上滑(auto=false)则跳出合集进新视频。
+      this.playEnded = false;
+      this.runPortraitSwitch(-1, true);
+      return;
+    }
+    // 横屏原状：0 单集循环 → 从头再放；1 随机连播 → 压栈下一条；2 停止推荐 → 黑屏只留推荐。
     const mode: number = this.prefs.playMode;
     if (mode === 0) {
       this.playEnded = false;
-      // 用串行的「从头重播」而不是 seek(0)+play()：completed 终态下两者会抢时序，进度回不到 0
       this.player.replay();
       this.showHud('单集循环');
       return;
     }
     if (mode === 1) {
       this.playEnded = false;
-      if (this.portraitMode) {
-        this.runPortraitSwitch(-1);
-      } else {
-        this.playRandomNext();
-      }
+      this.playRandomNext();
       return;
     }
     // 停止推荐：视频区黑屏，只展示推荐内容与「重播视频」
@@ -4007,6 +5805,8 @@ export struct VideoPage {
     this.playEnded = false;
     this.showRecommendCard = false;
     this.positionMs = 0;
+    this.positionRawMs = 0;
+    this.lastShownSec = -1;
     this.danmakuSetClock(0);
     this.player.replay();
     this.showControls();
@@ -4216,13 +6016,63 @@ export struct VideoPage {
     this.applyStatusBarContent(this.mainWin, this.lightStatusBar());
   }
 
+  /**
+   * 空降片段刻度（V2.2.1）：把片段画在滑轨上。slider 的 selected 色不支持下钻，
+   * 所以在 Slider 下方叠一条 2px 的刻度线，按百分比定位到片段区间。
+   */
+  @Builder
+  sbSegmentMarks(trackWidthPercent: number) {
+    if (this.sbEnabled && this.sponsorSegments.length > 0 && this.durationMs > 0) {
+      ForEach(this.sponsorSegments, (seg: SponsorSegment) => {
+        Column()
+          .width(`${((seg.endMs - seg.startMs) / this.durationMs * 100).toFixed(2)}%`)
+          .height(2)
+          .backgroundColor(SponsorCategory.color(seg.category))
+          .margin({ left: `${(seg.startMs / this.durationMs * 100).toFixed(2)}%` })
+      }, (seg: SponsorSegment) => seg.uuid)
+    }
+  }
+
   @Builder
   bottomBar() {
-    Row({ space: 8 }) {
-      Text(this.formatMs(this.positionMs))
-        .fontSize(11)
-        .fontColor($r('app.color.text_on_media'))
-      Slider({
+    // V2.2.3：非自动播放（手动起播）模式下底部控制条改走紧凑样式：少留一行间距、总高收窄，
+    // 并在起始时间左侧加「暂停 / 播放」按钮，方便用户手动起播与暂停；双击等原手势不变。
+    Column({ space: this.autoAllowed ? 4 : 0 }) {
+      // 空降刻度线：叠在滑轨正下方，宽度与滑轨一致（两端时间文本占位各 ~34vp，用 layoutWeight 补齐）
+      Row() {
+        Text(this.formatMs(this.positionMs))
+          .fontSize(11)
+          .fontColor($r('app.color.text_on_media'))
+          .opacity(0)
+        Stack({ alignContent: Alignment.Start }) {
+          Row()
+            .layoutWeight(1)
+          Row() {
+            this.sbSegmentMarks(100)
+          }
+          .layoutWeight(1)
+        }
+        .layoutWeight(1)
+        Text(this.formatMs(this.durationMs))
+          .fontSize(11)
+          .fontColor($r('app.color.text_on_media'))
+          .opacity(0)
+      }
+      Row({ space: this.autoAllowed ? 8 : 6 }) {
+        // V2.2.3：手动起播模式的播放 / 暂停按钮（暂停中显示播放三角，播放中显示暂停双竖线）；
+        // 补充需求：全屏播放模式下进度条最左侧也要常驻一份手动暂停按钮
+        if (!this.autoAllowed || this.fullscreen) {
+          SymbolGlyph(this.playing ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'))
+            .fontSize(18)
+            .fontColor([$r('app.color.text_on_media')])
+            .onClick(() => {
+              this.togglePlay();
+            })
+        }
+        Text(this.formatMs(this.positionMs))
+          .fontSize(11)
+          .fontColor($r('app.color.text_on_media'))
+        Slider({
         value: this.positionMs,
         min: 0,
         max: this.durationMs > 0 ? this.durationMs : 1,
@@ -4236,6 +6086,8 @@ export struct VideoPage {
         .onChange((value: number, mode: SliderChangeMode) => {
           this.dragging = mode !== SliderChangeMode.End;
           this.positionMs = value;
+          this.positionRawMs = value;
+          this.lastShownSec = Math.floor(value / 1000);
           // 弹幕跟着进度条走：拖动时立刻按新位置重排，松手 seek 后不用再等一次同步
           this.danmakuSetClock(value);
           if (mode === SliderChangeMode.End) {
@@ -4276,9 +6128,13 @@ export struct VideoPage {
         })
     }
     .width('100%')
-    .height(PLAYER_CTRL_HEIGHT)
-    .padding({ left: PAGE_PADDING, right: PAGE_PADDING })
+    .height(this.autoAllowed ? PLAYER_CTRL_HEIGHT + 20 : PLAYER_CTRL_HEIGHT + 10)
+    .padding({
+      left: this.autoAllowed ? PAGE_PADDING : 12,
+      right: this.autoAllowed ? PAGE_PADDING : 12
+    })
     .alignItems(VerticalAlign.Center)
+    }
   }
 
   /**
@@ -4360,7 +6216,9 @@ export struct VideoPage {
             // 画布首帧之前用封面占位，避免黑屏。
             // 这里用 Contain 而不是 Cover：b 站封面多是 16:10，Cover 会上下裁掉一截，
             // 叠在底部工具行上方时看起来就像「视频被白条盖住了」。
-            if (!this.started || this.playError.length > 0) {
+            // V2.2.3：手动起播等待态（已 prepared 但用户还没点播放）没有首帧，继续用封面占位，
+            // 用户点了播放才让位给画布。
+            if (!this.started || this.manualPending || this.playError.length > 0) {
               Image(this.detail.cover)
                 .width('100%')
                 .height('100%')
@@ -4369,24 +6227,29 @@ export struct VideoPage {
                 .draggable(false)
             }
 
-            // 弹幕层：叠在画面之上、控制层之下，跟着画面盒一起平移；不拦截手势。
-            // 用单块 Canvas 逐帧绘制，位置按视频时间轴算，暂停 / 拖动 / 切集都能精确对上。
-            Canvas(this.danmakuCtx)
-              .width('100%')
-              .height('100%')
-              .onReady(() => {
-                this.danmakuReady = true;
-              })
-              .onAreaChange((oldValue: Area, newValue: Area) => {
-                const width: number = Number(newValue.width);
-                const height: number = Number(newValue.height);
-                if (width > 0 && height > 0) {
-                  this.danmakuWidth = width;
-                  this.danmakuHeight = height;
-                  this.danmakuReady = true;
-                }
-              })
+            // 弹幕层已移到外层 Stack（V2.2.3 补充）：竖屏连播时它要显示在视频区上方空白，
+            // 不能跟着画面盒一起被裁剪 / 平移，见下方 Canvas 节点。
+
+            // V2.2.2 补充：加载 / 缓冲提示。换片拉详情、起播等首帧、播放中网络缓冲、
+            // 画面停帧自救期间都给出转圈，让用户分得清「在加载」还是「卡死了」。
+            // 不拦截手势（点击 / 长按 / 滑动照常生效），出错时让位给错误层。
+            // V2.2.3：manualPending 时播放器停在 prepared、不出首帧，videoBuffering 会一直为 true，
+            // 那不是「在缓冲」—— 这一段交给封面 + 底部播放按钮，不要转圈。
+            if (this.playError.length === 0 && (this.loading || !this.started || (this.videoBuffering && !this.manualPending))) {
+              Column({ space: 8 }) {
+                LoadingProgress()
+                  .width(32)
+                  .height(32)
+                  .color($r('app.color.text_on_media'))
+                Text(this.loading || !this.started ? '正在加载…' : '缓冲中…')
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_on_media'))
+              }
+              .padding({ left: 16, right: 16, top: 12, bottom: 10 })
+              .borderRadius(12)
+              .backgroundColor($r('app.color.scrim'))
               .hitTestBehavior(HitTestMode.None)
+            }
 
             if (this.playError.length > 0) {
               Column({ space: 8 }) {
@@ -4438,6 +6301,29 @@ export struct VideoPage {
       .backgroundColor(Color.Black)
       .clip(true)
 
+      // 弹幕层（V2.2.3 补充）：竖屏连播时画布放在视频区上方的空白里 —— 从状态栏下沿
+      // 起算（0）到视频区顶部（100%），不再跟着画面盒被裁剪；其余模式仍铺满画面区域。
+      // 不拦截手势。
+      Canvas(this.danmakuCtx)
+        .width('100%')
+        .height(this.portraitMode && !this.fullscreen
+          ? Math.max(1, this.portraitVideoTop() - this.topInset) : '100%')
+        .margin({ top: this.portraitMode && !this.fullscreen ? this.topInset : 0 })
+        .onReady(() => {
+          this.danmakuReady = true;
+        })
+        .onAreaChange((oldValue: Area, newValue: Area) => {
+          const width: number = Number(newValue.width);
+          const height: number = Number(newValue.height);
+          if (width > 0 && height > 0) {
+            this.danmakuWidth = width;
+            this.danmakuHeight = height;
+            this.danmakuReady = true;
+            console.info(`MuLiDanmaku area w=${width} h=${height} pos=${newValue.position.x},${newValue.position.y} global=${newValue.globalPosition.x},${newValue.globalPosition.y} fs=${this.fullscreen} pm=${this.portraitMode} inset=${this.topInset}`);
+          }
+        })
+        .hitTestBehavior(HitTestMode.None)
+
       // 控制层：4s 无操作自动隐藏。竖屏连播模式不再复用这套控制条，
       // 顶栏 / 进度条 / 操作行改由独立的底部浮层承载，避免两套进度条和顶栏重复。
       if (this.controlsVisible && !this.portraitMode) {
@@ -4448,7 +6334,10 @@ export struct VideoPage {
           // 暂停/继续统一交给 GestureGroup 的双击分支，单击只切换控制条（隐藏/显示 UP 区），
           // 否则单击空白想收起 UP 区时会被这里的 onClick 判成暂停（手势冲突）。
           Column() {
-            if (!this.playing && this.playError.length === 0 && !this.loading) {
+            // V2.2.3：开头加载 / 手动起播等待（未点过播放）时不显示中央播放图标 ——
+            // 它原本会和开头的加载转圈叠在一起；开始播过之后，暂停 / 缓冲再显示它作暂停态提示。
+            if (!this.playing && this.started && this.playError.length === 0 && !this.loading
+              && !this.manualPending && !this.videoBuffering) {
               SymbolGlyph($r('sys.symbol.play_circle_fill'))
                 .fontSize(54)
                 .fontColor([$r('app.color.text_on_media')])
@@ -4464,7 +6353,7 @@ export struct VideoPage {
           } else {
             Row()
               .width('100%')
-              .height(PLAYER_CTRL_HEIGHT)
+              .height(PLAYER_CTRL_HEIGHT + 20)
           }
         }
         .width('100%')
@@ -4475,7 +6364,7 @@ export struct VideoPage {
 
       // 迷你进度条：无操作把界面收干净后，只在视频区域最低边留这一条。
       // 竖屏连播模式由独立底部浮层的固定进度条承载，不需要这条迷你进度条。
-      if (!this.controlsVisible && this.prefs.miniProgress && this.started && !this.portraitMode) {
+      if (!this.controlsVisible && this.prefs.miniProgress && this.started && !this.portraitMode && !this.playerLocked) {
         Column() {
           Blank()
           Progress({
@@ -4788,15 +6677,22 @@ export struct VideoPage {
     .alignItems(VerticalAlign.Center)
   }
 
-  /** 系统半模态的内容分发：一个 bindSheet 按 sheetKind 承载三个面板（收藏夹 / 播放设置 / 评论长按） */
+  /** 系统半模态的内容分发：一个 bindSheet 按 sheetKind 承载面板（收藏夹 / 投币 / 播放设置 / 评论长按 / 合集选集） */
   @Builder
   sheetContent() {
     if (this.sheetKind === SHEET_FAV) {
       this.favoriteSheet()
+    } else if (this.sheetKind === SHEET_COIN) {
+      // V2.2.1 投币面板：横竖屏共用
+      this.coinSheet()
     } else if (this.sheetKind === SHEET_SETTINGS) {
       this.portraitSettingsSheet()
     } else if (this.sheetKind === SHEET_COMMENT) {
       this.commentActionSheet()
+    } else if (this.sheetKind === SHEET_COPY_COMMENT) {
+      this.freeCopyCommentSheet()
+    } else if (this.sheetKind === SHEET_SEASON) {
+      this.seasonSheet()
     }
   }
 
@@ -5065,11 +6961,20 @@ export struct VideoPage {
       Scroll() {
         PlayerSettingsPanel({
           prefs: $prefs,
+          // V2.1.9：竖屏面板用竖屏口径——播放模式显示 3 项，默认随机连播不显示
+          isPortrait: true,
           onChanged: (key: string, value: number | boolean | string): void => {
             this.onSettingsChanged(key, value);
           },
           onShare: (): void => {
             this.shareVideo();
+          },
+          onReduce: (): void => {
+            this.reduceCurrentVideo();
+          },
+          // V2.2.1：空降助手「去配置」跳 我的-设置-辅助功能
+          onOpenAccessibility: (): void => {
+            this.pathStack?.pushPathByName('settings_accessibility', '');
           }
         })
       }
@@ -5087,10 +6992,10 @@ export struct VideoPage {
   /**
    * 评论长按操作面板（底部弹窗）。
    *
-   * 复制 = 把正文放进系统剪贴板（表情保留 `[doge]` 原始标记，和 b 站一致）；
-   * 分享 / 举报 先做占位；
-   * 最后一项按作者判断：自己发的是「删除回复」（走服务端删除），别人的是「删隐回复」
-   * （只写本地黑名单，仅自己不可见）。
+   * 复制评论 = 把正文放进系统剪贴板（表情保留 `[doge]` 原始标记，和 b 站一致）；
+   * 分享评论 / 举报评论 先做占位；
+   * 最后一项「删隐评论」按作者判断：自己发的是走服务端删除，别人的是只写本地黑名单（仅自己不可见）。
+   * V2.1.8 反馈：所有项统一为「xx评论」格式。
    */
   @Builder
   commentActionSheet() {
@@ -5108,16 +7013,22 @@ export struct VideoPage {
         .color($r('app.color.divider'))
         .strokeWidth(0.5)
 
-      this.commentSheetAction('复制回复', false, () => {
+      // V2.1.8 反馈：文案统一为「xx评论」格式，与「删隐评论」一致，
+      // 不再出现「复制 / 分享 / 举报」这类不带「评论」后缀的项。
+      // V2.1.9：复制拆成「复制全部」与「自由复制」——后者让用户自己框选要复制的内容与长度。
+      this.commentSheetAction('复制全部评论', false, () => {
         this.copyComment();
       })
-      this.commentSheetAction('分享回复', false, () => {
-        this.toast('分享回复待接入');
+      this.commentSheetAction('自由复制评论', false, () => {
+        this.openFreeCopyComment();
       })
-      this.commentSheetAction('举报回复', false, () => {
-        this.toast('举报回复待接入');
+      this.commentSheetAction('分享评论', false, () => {
+        this.shareComment();
       })
-      this.commentSheetAction(this.sheetDeleteLabel(), true, () => {
+      this.commentSheetAction('举报评论', false, () => {
+        this.toast('举报入口待接入');
+      })
+      this.commentSheetAction('删隐评论', true, () => {
         this.deleteOrHideComment();
       })
 
@@ -5128,6 +7039,54 @@ export struct VideoPage {
 
       this.commentSheetAction('取消', false, () => {
         // 只关面板
+      })
+    }
+    .width('100%')
+    .padding({ bottom: 6 })
+    .clip(true)
+  }
+
+  /**
+   * V2.1.9：自由复制评论面板。
+   * 正文用 .copyOption(LocalDevice) 打开系统选词菜单，用户长按后自己拖动把手选择要复制的内容与长度；
+   * 应用不直接写剪贴板，选中内容由系统复制/分享菜单处理，做到「用户自定义复制文本内容和长度」。
+   */
+  @Builder
+  freeCopyCommentSheet() {
+    Column() {
+      Text('自由复制评论')
+        .fontSize(16)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.text_primary'))
+        .width('100%')
+        .textAlign(TextAlign.Center)
+        .padding({ top: 16, bottom: 10 })
+
+      Text('长按下方文字，拖动选择要复制的内容')
+        .fontSize(12)
+        .fontColor($r('app.color.text_tertiary'))
+        .width('100%')
+        .textAlign(TextAlign.Center)
+        .padding({ bottom: 12 })
+
+      Scroll() {
+        Text(this.sheetComment.message)
+          .fontSize(15)
+          .fontColor($r('app.color.text_primary'))
+          .copyOption(CopyOptions.LocalDevice)
+          .textAlign(TextAlign.Start)
+          .width('100%')
+          .padding(16)
+      }
+      .scrollBar(BarState.Auto)
+      .constraintSize({ maxHeight: '50%' })
+
+      Divider()
+        .color($r('app.color.divider'))
+        .strokeWidth(0.5)
+
+      this.commentSheetAction('完成', false, () => {
+        // 只关面板，复制已由系统选词菜单完成
       })
     }
     .width('100%')
@@ -5195,18 +7154,18 @@ export struct VideoPage {
         .alignItems(HorizontalAlign.Start)
 
         Row({ space: 3 }) {
-          SymbolGlyph($r('sys.symbol.plus'))
+          SymbolGlyph(this.authorFollowed ? $r('sys.symbol.checkmark') : $r('sys.symbol.plus'))
             .fontSize(12)
-            .fontColor([$r('app.color.brand_primary')])
-          Text('关注')
+            .fontColor([this.authorFollowed ? $r('app.color.text_secondary') : $r('app.color.brand_primary')])
+          Text(this.authorFollowed ? '已关注' : '关注')
             .fontSize(13)
-            .fontColor($r('app.color.brand_primary'))
+            .fontColor(this.authorFollowed ? $r('app.color.text_secondary') : $r('app.color.brand_primary'))
         }
         .padding({ left: 10, right: 14, top: 6, bottom: 6 })
-        .backgroundColor($r('app.color.brand_tint'))
+        .backgroundColor(this.authorFollowed ? $r('app.color.bg_field') : $r('app.color.brand_tint'))
         .borderRadius(15)
         .onClick(() => {
-          this.toast('关注功能待建设');
+          this.toggleAuthorFollow();
         })
       }
       .width('100%')
@@ -5224,6 +7183,8 @@ export struct VideoPage {
             this.portraitDescExpanded = !this.portraitDescExpanded;
           })
       }
+      // V2.1.6：竖屏简介下方挂同一张合集卡，点开还是那个选集面板
+      this.portraitSeasonCard()
     }
     .width('100%')
     // 竖屏画面现在铺满屏宽、会一直伸到信息区后面：这里改用「透明 → 黑」的渐变收口，
@@ -5244,9 +7205,19 @@ export struct VideoPage {
   @Builder
   likePortraitItem() {
     Column({ space: 3 }) {
-      SymbolGlyph($r('sys.symbol.hand_thumbsup'))
-        .fontSize(24)
-        .fontColor([this.liked ? $r('app.color.brand_primary') : $r('app.color.text_on_media')])
+      Stack({ alignContent: Alignment.Center }) {
+        SymbolGlyph($r('sys.symbol.hand_thumbsup'))
+          .fontSize(24)
+          .fontColor([this.liked ? $r('app.color.brand_primary') : $r('app.color.text_on_media')])
+        // V2.2.3 补充：长按三连的绕圈进度环，圈满触发，中途松手取消
+        if (this.tripleHoldActive) {
+          Progress({ value: this.tripleHoldPct, total: 100, type: ProgressType.Ring })
+            .width(36)
+            .height(36)
+            .style({ strokeWidth: 2 })
+            .color($r('app.color.brand_primary'))
+        }
+      }
       Text(this.likeTextUi.length > 0 ? this.bareCount(this.likeTextUi) : '赞')
         .fontSize(9)
         .fontColor(this.liked ? $r('app.color.brand_primary') : $r('app.color.text_on_media'))
@@ -5256,8 +7227,23 @@ export struct VideoPage {
     .width(40)
     .alignItems(HorizontalAlign.Center)
     .onClick(() => {
+      if (this.suppressLikeClick) {
+        this.suppressLikeClick = false;
+        return;
+      }
       this.toggleLike();
     })
+    // 长按点赞：绕圈走满触发一键三连（点赞 + 投 1 币 + 收藏到默认夹），中途松手取消
+    .gesture(LongPressGesture({ repeat: false, duration: 300 })
+      .onAction(() => {
+        this.startTripleHold();
+      })
+      .onActionEnd(() => {
+        this.cancelTripleHold();
+      })
+      .onActionCancel(() => {
+        this.cancelTripleHold();
+      }))
   }
 
   /** 竖屏操作行里的收藏项：与横屏同源，已收藏时常亮 */
@@ -5315,7 +7301,10 @@ export struct VideoPage {
 
         this.likePortraitItem()
         this.portraitActionCount($r('sys.symbol.medal'),
-          this.detail.coinText.length > 0 ? this.bareCount(this.detail.coinText) : '币', undefined, $r('app.media.toubi'))
+          this.detail.coinText.length > 0 ? this.bareCount(this.detail.coinText) : '币', () => {
+            // V2.2.1：竖屏操作行的币按钮同样打开投币面板
+            this.openCoinSheet();
+          }, $r('app.media.toubi'))
         this.favPortraitItem()
         // 评论：退出竖屏连播，回到普通播放页并直接切到评论区
         this.portraitActionCount($r('sys.symbol.message'),
@@ -5352,6 +7341,8 @@ export struct VideoPage {
         .onChange((value: number, mode: SliderChangeMode) => {
           this.dragging = mode !== SliderChangeMode.End;
           this.positionMs = value;
+          this.positionRawMs = value;
+          this.lastShownSec = Math.floor(value / 1000);
           // 弹幕跟着进度条走：拖动时立刻按新位置重排，松手 seek 后不用再等一次同步
           this.danmakuSetClock(value);
           if (mode === SliderChangeMode.End) {
@@ -5378,6 +7369,7 @@ export struct VideoPage {
           .width(24)
           .height(24)
           .objectFit(ImageFit.Contain)
+          .fillColor($r('app.color.text_on_media'))
           .draggable(false)
       } else {
         SymbolGlyph(icon)
@@ -5542,6 +7534,51 @@ export struct VideoPage {
     return parts.join(' · ');
   }
 
+  /** 向关系接口核对作者关注态：未登录 / 失败时保持原值，不闪 */
+  private async refreshAuthorFollow(): Promise<void> {
+    const mid: number = this.detail.authorMid;
+    if (mid <= 0) {
+      return;
+    }
+    try {
+      const followed: boolean = await SpaceService.isFollowing(mid);
+      // 查询期间可能已经切到别的视频，旧结果不能盖掉新作者的状态
+      if (mid === this.detail.authorMid) {
+        this.authorFollowed = followed;
+      }
+    } catch (err) {
+      console.info(`MuLiVideo author follow refresh failed: ${err}`);
+    }
+  }
+
+  /** 作者栏关注 / 取关：乐观更新，失败回滚 */
+  private async toggleAuthorFollow(): Promise<void> {
+    const mid: number = this.detail.authorMid;
+    if (mid <= 0) {
+      this.toast('UP 主信息还没就绪');
+      return;
+    }
+    if (this.authorFollowBusy) {
+      return;
+    }
+    if (!AuthService.isLogin()) {
+      this.toast('请先登录后再关注');
+      return;
+    }
+    const next: boolean = !this.authorFollowed;
+    this.authorFollowBusy = true;
+    this.authorFollowed = next;
+    try {
+      await SpaceService.setFollow(mid, next);
+      this.toast(next ? '已关注' : '已取消关注');
+    } catch (err) {
+      this.authorFollowed = !next;
+      this.toast(err instanceof Error ? err.message : '关注操作失败');
+    } finally {
+      this.authorFollowBusy = false;
+    }
+  }
+
   /** 进作者的个人主页（头像 / 昵称可点，关注按钮单独响应） */
   private openAuthor(): void {
     if (this.detail.authorMid <= 0) {
@@ -5598,18 +7635,18 @@ export struct VideoPage {
       })
 
       Row({ space: 3 }) {
-        SymbolGlyph($r('sys.symbol.plus'))
+        SymbolGlyph(this.authorFollowed ? $r('sys.symbol.checkmark') : $r('sys.symbol.plus'))
           .fontSize(12)
-          .fontColor([$r('app.color.brand_primary')])
-        Text('关注')
+          .fontColor([this.authorFollowed ? $r('app.color.text_secondary') : $r('app.color.brand_primary')])
+        Text(this.authorFollowed ? '已关注' : '关注')
           .fontSize(13)
-          .fontColor($r('app.color.brand_primary'))
+          .fontColor(this.authorFollowed ? $r('app.color.text_secondary') : $r('app.color.brand_primary'))
       }
       .padding({ left: 10, right: 14, top: 6, bottom: 6 })
-      .backgroundColor($r('app.color.brand_tint'))
+      .backgroundColor(this.authorFollowed ? $r('app.color.bg_field') : $r('app.color.brand_tint'))
       .borderRadius(15)
       .onClick(() => {
-        this.toast('关注功能待建设');
+        this.toggleAuthorFollow();
       })
     }
     .width('100%')
@@ -5684,6 +7721,7 @@ export struct VideoPage {
           .width(23)
           .height(23)
           .objectFit(ImageFit.Contain)
+          .fillColor($r('app.color.text_primary'))
           .draggable(false)
       } else {
         SymbolGlyph(icon)
@@ -5710,9 +7748,19 @@ export struct VideoPage {
   @Builder
   likeActionItem() {
     Column({ space: 5 }) {
-      SymbolGlyph($r('sys.symbol.hand_thumbsup'))
-        .fontSize(23)
-        .fontColor([this.liked ? $r('app.color.brand_primary') : $r('app.color.text_secondary')])
+      Stack({ alignContent: Alignment.Center }) {
+        SymbolGlyph($r('sys.symbol.hand_thumbsup'))
+          .fontSize(23)
+          .fontColor([this.liked ? $r('app.color.brand_primary') : $r('app.color.text_secondary')])
+        // V2.2.3 补充：长按三连的绕圈进度环，圈满触发，中途松手取消
+        if (this.tripleHoldActive) {
+          Progress({ value: this.tripleHoldPct, total: 100, type: ProgressType.Ring })
+            .width(36)
+            .height(36)
+            .style({ strokeWidth: 2 })
+            .color($r('app.color.brand_primary'))
+        }
+      }
       Text(this.likeTextUi.length > 0 ? this.likeTextUi : '点赞')
         .fontSize(11)
         .fontColor(this.liked ? $r('app.color.brand_primary') : $r('app.color.text_tertiary'))
@@ -5721,8 +7769,23 @@ export struct VideoPage {
     .layoutWeight(1)
     .alignItems(HorizontalAlign.Center)
     .onClick(() => {
+      if (this.suppressLikeClick) {
+        this.suppressLikeClick = false;
+        return;
+      }
       this.toggleLike();
     })
+    // 长按点赞：绕圈走满触发一键三连（横屏互动行），中途松手取消
+    .gesture(LongPressGesture({ repeat: false, duration: 300 })
+      .onAction(() => {
+        this.startTripleHold();
+      })
+      .onActionEnd(() => {
+        this.cancelTripleHold();
+      })
+      .onActionCancel(() => {
+        this.cancelTripleHold();
+      }))
   }
 
   /** 互动行里的收藏项：已在收藏夹里就常亮，点开选择收藏夹 */
@@ -5751,7 +7814,10 @@ export struct VideoPage {
       this.likeActionItem()
       this.actionItem($r('sys.symbol.hand_thumbsdown'), '点踩')
       this.actionItem($r('sys.symbol.medal'),
-        this.detail.coinText.length > 0 ? this.detail.coinText : 'toubi', undefined, $r('app.media.toubi'))
+        this.detail.coinText.length > 0 ? this.detail.coinText : '投币', () => {
+          // V2.2.1：接投币面板（参考 PiliNara，web 端 coin/add）
+          this.openCoinSheet();
+        }, $r('app.media.toubi'))
       this.favActionItem()
       this.actionItem($r('sys.symbol.arrow_clockwise'), '再看', () => {
         this.addToWatchLater();
@@ -5765,6 +7831,32 @@ export struct VideoPage {
     .padding({ top: 4, bottom: 10 })
   }
 
+  /**
+   * 简介标签（V2.1.6）：接口单独拉取，包裹在简介区内。
+   *
+   * 一个标签都没拉到时整段不渲染 —— 不给空行留白。
+   */
+  @Builder
+  tagRow() {
+    if (this.tagList.length > 0) {
+      Flex({ wrap: FlexWrap.Wrap }) {
+        ForEach(this.tagList, (tag: string, index: number) => {
+          Text(tag)
+            .fontSize(11)
+            .fontColor($r('app.color.text_secondary'))
+            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+            .backgroundColor($r('app.color.bg_field'))
+            .borderRadius(9)
+            .margin({ right: 6, bottom: 6 })
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }, (tag: string, index: number) => `${index}-${tag}`)
+      }
+      .width('100%')
+      .padding({ top: 2 })
+    }
+  }
+
   /** 简介：标题右侧箭头展开后，在互动行下方直接向下铺开 */
   @Builder
   briefBlock() {
@@ -5776,14 +7868,237 @@ export struct VideoPage {
         .fontColor($r('app.color.text_secondary'))
         .maxLines(10)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
+        // V2.1.6：简介内容自由复制开关（默认开）——关掉后长按不再弹选择菜单
+        .copyOption(this.briefCopy ? CopyOptions.LocalDevice : CopyOptions.None)
       Text(`BV号 ${this.detail.bvid}`)
         .width('100%')
         .fontSize(11)
         .fontColor($r('app.color.text_tertiary'))
+        .copyOption(this.briefCopy ? CopyOptions.LocalDevice : CopyOptions.None)
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)
     .padding({ top: 4, bottom: 12 })
+  }
+
+  /**
+   * 视频合集（V2.1.6）。
+   *
+   * 稿件属于某个合集时 view 接口会带 `ugc_season`。这里只放一张**单卡片**：
+   * 左边合集名、右边下拉箭头，点开走系统半模态的选集面板（`seasonSheet`）。
+   * 选集直接在本页视频区换源播放，不再压一个新的二级页。
+   */
+  @Builder
+  seasonBlock() {
+    if (this.detail.season !== null && this.detail.season.episodes.length > 0) {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text('合集')
+            .fontSize(10)
+            .fontColor($r('app.color.brand_primary'))
+          Text(this.detail.season.title)
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Text(`共 ${this.detail.season.total} 集`)
+          .fontSize(11)
+          .fontColor($r('app.color.text_tertiary'))
+        SymbolGlyph($r('sys.symbol.chevron_down'))
+          .fontSize(13)
+          .fontColor([$r('app.color.text_secondary')])
+      }
+      .width('100%')
+      .padding({ left: 12, right: 12, top: 9, bottom: 9 })
+      .backgroundColor($r('app.color.bg_field'))
+      .borderRadius(12)
+      .margin({ top: 4, bottom: 12 })
+      .onClick(() => {
+        this.openSheet(SHEET_SEASON);
+      })
+    }
+  }
+
+  /** 竖屏沉浸态里的合集卡：压在简介（标题）下方，半透明底不要抢画面 */
+  @Builder
+  portraitSeasonCard() {
+    if (this.detail.season !== null && this.detail.season.episodes.length > 0) {
+      Row({ space: 6 }) {
+        Text('合集')
+          .fontSize(10)
+          .fontColor($r('app.color.text_on_media'))
+          .opacity(0.72)
+        Text(this.detail.season.title)
+          .fontSize(11)
+          .fontColor($r('app.color.text_on_media'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        Text(`共 ${this.detail.season.total} 集`)
+          .fontSize(10)
+          .fontColor($r('app.color.text_on_media'))
+          .opacity(0.6)
+        SymbolGlyph($r('sys.symbol.chevron_down'))
+          .fontSize(11)
+          .fontColor([$r('app.color.text_on_media')])
+      }
+      .width('100%')
+      .padding({ left: 9, right: 9, top: 5, bottom: 5 })
+      .backgroundColor('#33FFFFFF')
+      .borderRadius(9)
+      .margin({ top: 6 })
+      .onClick(() => {
+        this.openSheet(SHEET_SEASON);
+      })
+    }
+  }
+
+  /** 合集里全部集数（面板用），无合集时给空数组 */
+  private seasonList(): Array<SeasonEpisode> {
+    return this.detail.season !== null ? this.detail.season.episodes : [];
+  }
+
+  /**
+   * 合集选集面板（系统半模态）：左封面、右信息，上滑浏览全部。
+   * 点一条直接在本页视频区换源，并切进竖屏沉浸模式。
+   */
+  @Builder
+  seasonSheet() {
+    Column({ space: 0 }) {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text(this.detail.season !== null ? `合集 · ${this.detail.season.title}` : '合集')
+            .fontSize(17)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('app.color.text_primary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(`共 ${this.seasonList().length} 集 · 点一集直接在本页播放`)
+            .fontSize(11)
+            .fontColor($r('app.color.text_tertiary'))
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .padding({ left: 18, right: 18, top: 4, bottom: 10 })
+
+      List({ space: 2 }) {
+        ForEach(this.seasonList(), (ep: SeasonEpisode, index: number) => {
+          ListItem() {
+            this.seasonSheetRow(ep, index)
+          }
+        }, (ep: SeasonEpisode, index: number) => `${index}-${ep.bvid}`)
+      }
+      .layoutWeight(1)
+      .width('100%')
+      .padding({ left: 10, right: 10 })
+      .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.Spring)
+
+      Row()
+        .width('100%')
+        .height(this.bottomInset + 8)
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  /** 选集面板里的一行：左封面、右标题与时长/播放量，当前集用主题色 */
+  @Builder
+  seasonSheetRow(ep: SeasonEpisode, index: number) {
+    Row({ space: 10 }) {
+      if (ep.cover.length > 0) {
+        Image(ep.cover)
+          .width(112)
+          .height(63)
+          .borderRadius(8)
+          .objectFit(ImageFit.Cover)
+          .alt($r('app.color.bg_field'))
+          .draggable(false)
+      } else {
+        Column()
+          .width(112)
+          .height(63)
+          .borderRadius(8)
+          .backgroundColor($r('app.color.bg_field'))
+      }
+
+      Column({ space: 4 }) {
+        Text(ep.title.length > 0 ? ep.title : '未命名')
+          .fontSize(13)
+          .fontColor(ep.bvid === this.detail.bvid
+            ? $r('app.color.brand_primary') : $r('app.color.text_primary'))
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+        Text(this.seasonRowMeta(ep, index))
+          .fontSize(10)
+          .fontColor($r('app.color.text_tertiary'))
+          .maxLines(1)
+          .width('100%')
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      if (ep.bvid === this.detail.bvid) {
+        Text('正在播放')
+          .fontSize(10)
+          .fontColor($r('app.color.brand_primary'))
+      }
+    }
+    .width('100%')
+    .padding({ left: 8, right: 8, top: 7, bottom: 7 })
+    .borderRadius(10)
+    .onClick(() => {
+      this.playSeasonEpisode(ep, index);
+    })
+  }
+
+  /** 选集行副标题：第 N 集 · 时长 · 播放量 */
+  private seasonRowMeta(ep: SeasonEpisode, index: number): string {
+    const parts: Array<string> = [`第 ${index + 1} 集`];
+    if (ep.duration > 0) {
+      parts.push(durationText(ep.duration));
+    }
+    if (ep.viewText.length > 0) {
+      parts.push(`${ep.viewText} 播放`);
+    }
+    return parts.join(' · ');
+  }
+
+  /**
+   * 选集播放：**不压新页面**，直接在本页视频区换源；并切进竖屏沉浸模式。
+   * 封面先挂到切换垫层，取流慢也不会是一屏纯黑。
+   */
+  private playSeasonEpisode(ep: SeasonEpisode, index: number): void {
+    if (ep.bvid.length === 0) {
+      return;
+    }
+    this.closeSheet();
+    this.holdSpeedActive = false;
+    if (ep.cover.length > 0) {
+      this.portraitNextCover = ep.cover;
+    }
+    this.briefExpanded = false;
+    this.resetTab();
+    this.videoParam = new VideoOpenParam(ep.bvid, ep.aid, ep.cid);
+    // 选集不再强制切竖屏沉浸：就在当前的横屏播放页里换源播放，
+    // 想沉浸观看仍然可以自己点竖屏按钮。
+    if (this.portraitMode) {
+      this.portraitMode = false;
+      setTimeout(() => {
+        this.syncCanvasSize();
+      }, 60);
+    }
+    this.loadDetail();
+    this.scroller.scrollTo({ xOffset: 0, yOffset: 0 });
+    this.toast(`正在播放第 ${index + 1} 集`);
   }
 
   /** 设置页签：内联向下列表，不占用侧边栏 */
@@ -5803,6 +8118,9 @@ export struct VideoPage {
         },
         onShare: (): void => {
           this.shareVideo();
+        },
+        onReduce: (): void => {
+          this.reduceCurrentVideo();
         }
       })
     }
@@ -5834,6 +8152,10 @@ export struct VideoPage {
       .width(132)
       .height(74)
 
+      // 右侧信息区三行（V2.2.2）：
+      //   第一行 视频名称（两行截断）
+      //   第二行 (已关注) UP 主——去掉 @ 前缀，已关注时给同款标记
+      //   第三行 播放量 + 弹幕数 + 投币数（图标 + 数字）
       Column({ space: 4 }) {
         Text(card.title)
           .fontSize(14)
@@ -5841,16 +8163,32 @@ export struct VideoPage {
           .fontColor($r('app.color.text_primary'))
           .maxLines(2)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
-        // UP 主后面带分区名：让人一眼看出「为什么推这条」（同一分区 / 同一 UP 的关联稿件）
-        Text(this.recommendSubtitle(card))
-          .fontSize(11)
-          .fontColor($r('app.color.text_tertiary'))
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-        Text(this.recommendMeta(card))
-          .fontSize(11)
-          .fontColor($r('app.color.text_tertiary'))
-          .maxLines(1)
+        Row({ space: 4 }) {
+          if (card.followed) {
+            Text('已关注')
+              .fontSize(9)
+              .fontColor($r('app.color.brand_primary'))
+              .padding({ left: 3, right: 3, top: 1, bottom: 1 })
+              .border({ width: 0.5, color: $r('app.color.brand_line') })
+              .borderRadius(3)
+              .flexShrink(0)
+          }
+          Text(this.recommendAuthor(card))
+            .fontSize(11)
+            .fontColor($r('app.color.text_secondary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+        VideoStats({
+          play: card.viewText,
+          danmu: card.danmuText,
+          coin: card.coinText ?? '',
+          iconSize: 11,
+          textSize: 11,
+          tint: $r('app.color.text_tertiary')
+        })
       }
       .layoutWeight(1)
       .alignItems(HorizontalAlign.Start)
@@ -5863,27 +8201,12 @@ export struct VideoPage {
     })
   }
 
-  /** 推荐行的第二行：@UP 主 · 分区（分区只有相关推荐接口才给） */
-  private recommendSubtitle(card: VideoCard): string {
-    const author: string = card.author.length > 0 ? `@${card.author}` : '';
-    const tname: string = card.tname !== undefined ? card.tname : '';
-    if (author.length === 0) {
-      return tname;
+  /** 推荐行第二行：UP 主名（没有 @ 前缀；没有 UP 名时退回分区名，免得整行空着） */
+  private recommendAuthor(card: VideoCard): string {
+    if (card.author.length > 0) {
+      return card.author;
     }
-    return tname.length > 0 ? `${author} · ${tname}` : author;
-  }
-
-  /** 推荐行的第三行：播放量 · 发布时间（原先把「弹幕」和发布时间硬拼在一起，读起来是断的） */
-  private recommendMeta(card: VideoCard): string {
-    const parts: Array<string> = [];
-    if (card.viewText.length > 0) {
-      parts.push(card.viewText);
-    }
-    const when: string = pubTimeText(card.pubTs);
-    if (when.length > 0) {
-      parts.push(when);
-    }
-    return parts.join(' · ');
+    return card.tname !== undefined ? card.tname : '';
   }
 
   @Builder
@@ -5999,48 +8322,110 @@ export struct VideoPage {
     return segments;
   }
 
-  /** 把一段纯文本按 @昵称 再切一次，@ 片段单独上色，方便以后点击跳主页 */
+  /** 把一段纯文本按 @昵称 / URL 再切一次，命中片段单独上色并支持点击 */
   private pushTextSegments(out: Array<CommentSegment>, text: string): void {
     if (text.length === 0) {
       return;
     }
-    const parts: Array<CommentSegment> = this.splitMention(text);
+    const parts: Array<CommentSegment> = this.splitRichText(text);
     for (let i = 0; i < parts.length; i++) {
       out.push(parts[i]);
     }
   }
 
-  /** 切分 @昵称：返回的片段里 mention = true 的是「@ + 昵称」整段 */
-  private splitMention(text: string): Array<CommentSegment> {
+  /** 切分纯文本：mention = true 为「@ + 昵称」，link 非空为超链接，其余为普通文本 */
+  private splitRichText(text: string): Array<CommentSegment> {
     const out: Array<CommentSegment> = [];
     const total: number = text.length;
     let cursor: number = 0;
     let i: number = 0;
     while (i < total) {
-      if (text.charAt(i) !== '@') {
-        i += 1;
+      // 链接优先（URL 里可能含 @，避免被 @ 分支截断）
+      const link: string = this.matchUrlAt(text, i);
+      if (link.length > 0) {
+        if (i > cursor) {
+          out.push(new CommentSegment(text.substring(cursor, i), ''));
+        }
+        out.push(new CommentSegment(link, '', false, link));
+        i += link.length;
+        cursor = i;
         continue;
       }
-      let end: number = i + 1;
-      while (end < total && this.isNameChar(text.charAt(end))) {
-        end += 1;
+      if (text.charAt(i) === '@') {
+        let end: number = i + 1;
+        while (end < total && this.isNameChar(text.charAt(end))) {
+          end += 1;
+        }
+        // 光一个 @ 后面没有昵称字符：当普通文本
+        if (end > i + 1) {
+          if (i > cursor) {
+            out.push(new CommentSegment(text.substring(cursor, i), ''));
+          }
+          out.push(new CommentSegment(text.substring(i, end), '', true));
+          cursor = end;
+          i = end;
+          continue;
+        }
       }
-      // 光一个 @ 后面没有昵称字符：当普通文本
-      if (end === i + 1) {
-        i += 1;
-        continue;
-      }
-      if (i > cursor) {
-        out.push(new CommentSegment(text.substring(cursor, i), ''));
-      }
-      out.push(new CommentSegment(text.substring(i, end), '', true));
-      cursor = end;
-      i = end;
+      i += 1;
     }
     if (cursor < total) {
       out.push(new CommentSegment(text.substring(cursor), ''));
     }
     return out;
+  }
+
+  /** 从 start 起尝试识别 URL（http/https/www），命中返回完整串，否则空串 */
+  private matchUrlAt(text: string, start: number): string {
+    const total: number = text.length;
+    const probe: string = text.substring(start, Math.min(total, start + 8)).toLowerCase();
+    let prefixLen: number = 0;
+    if (probe.startsWith('https://')) {
+      prefixLen = 8;
+    } else if (probe.startsWith('http://')) {
+      prefixLen = 7;
+    } else if (probe.startsWith('www.')) {
+      prefixLen = 4;
+    } else {
+      return '';
+    }
+    let end: number = start + prefixLen;
+    while (end < total && !this.isUrlStopChar(text.charAt(end))) {
+      end += 1;
+    }
+    let url: string = text.substring(start, end);
+    // 去掉结尾常见标点
+    const trailing: string = '.,!?;:，。！？；：、）)】]}"\'”’';
+    while (url.length > prefixLen && trailing.indexOf(url.charAt(url.length - 1)) >= 0) {
+      url = url.substring(0, url.length - 1);
+    }
+    return url;
+  }
+
+  /** URL 内容停止字符：空白与中文（中文多作正文标点，非链接本体） */
+  private isUrlStopChar(ch: string): boolean {
+    if (ch.length === 0) {
+      return true;
+    }
+    if (ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t') {
+      return true;
+    }
+    return ch.charCodeAt(0) > 0x2e80;
+  }
+
+  /** 点击评论里的链接：打开通用网页二级页 */
+  private openCommentLink(url: string): void {
+    if (url.length === 0) {
+      return;
+    }
+    let full: string = url;
+    if (full.startsWith('www.')) {
+      full = 'https://' + full;
+    }
+    const param: WebLinkParam = new WebLinkParam();
+    param.url = full;
+    param.title = '';
+    this.pushChild('webLink', param);
   }
 
   /** @昵称 里允许出现的字符：中英数字、下划线、连字符 */
@@ -6076,6 +8461,13 @@ export struct VideoPage {
             .height(fontSize + 5)
             .objectFit(ImageFit.Contain)
             .verticalAlign(ImageSpanAlignment.CENTER)
+        } else if (seg.link.length > 0) {
+          // 链接文本：品牌粉 + 下划线 + 点击打开网页二级页
+          Span(seg.text)
+            .fontColor($r('app.color.brand_primary'))
+            .fontWeight(FontWeight.Medium)
+            .decoration({ type: TextDecorationType.Underline, color: $r('app.color.brand_primary') })
+            .onClick(() => this.openCommentLink(seg.link))
         } else if (seg.mention) {
           // @某人：品牌粉 + 中等字重，和正文区分开（后续接点击跳主页）
           Span(seg.text)
@@ -6084,7 +8476,7 @@ export struct VideoPage {
         } else {
           Span(seg.text)
         }
-      }, (seg: CommentSegment, index: number) => `cseg_${index}_${seg.text.length}_${seg.url.length}`)
+      }, (seg: CommentSegment, index: number) => `cseg_${index}_${seg.text.length}_${seg.url.length}_${seg.link.length}`)
     }
     .width('100%')
     .fontSize(fontSize)
@@ -6092,6 +8484,48 @@ export struct VideoPage {
     .fontColor($r('app.color.text_primary'))
     .maxLines(maxLines)
     .textOverflow({ overflow: TextOverflow.Ellipsis })
+  }
+
+  /** 评论配图缩略图边长（vp）：统一方形，横排一条，超出横向滑动 */
+  private commentThumbSize(): number {
+    return 104;
+  }
+
+  /**
+   * 评论配图（V2.1.8）。
+   *
+   * 由「两列自动换行」改成「一个框内横排 + 横向滑动」：
+   * 一条评论最多 9 张，铺开会把楼层撑得很高、也挤掉正文；横排只占一条高度，
+   * 想看全的左右滑即可。点任意一张进全屏预览（左上角页码、右上角分享 / 下载）。
+   */
+  @Builder
+  commentPictures(item: VideoComment) {
+    if (item.pictures.length > 0) {
+      Scroll() {
+        Row({ space: 6 }) {
+          ForEach(item.pictures, (pic: CommentPicture, index: number) => {
+            Image(pic.url)
+              .width(this.commentThumbSize())
+              .height(this.commentThumbSize())
+              .objectFit(ImageFit.Cover)
+              .borderRadius(6)
+              .alt($r('app.color.bg_field'))
+              .draggable(false)
+              .onClick(() => {
+                this.openPictureViewer(item, index);
+              })
+          }, (pic: CommentPicture, index: number) => `cpic_${item.rpid}_${index}`)
+        }
+        .height(this.commentThumbSize())
+        .alignItems(VerticalAlign.Center)
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .height(this.commentThumbSize())
+      .margin({ top: 6 })
+      .align(Alignment.Start)
+    }
   }
 
   @Builder
@@ -6135,10 +8569,19 @@ export struct VideoPage {
                 .backgroundColor($r('app.color.brand_primary'))
                 .borderRadius(3)
             }
+            if (item.isUpTop) {
+              Text('置顶')
+                .fontSize(9)
+                .fontColor($r('app.color.brand_primary'))
+                .padding({ left: 3, right: 3, top: 1, bottom: 1 })
+                .backgroundColor($r('app.color.brand_soft'))
+                .borderRadius(3)
+            }
           }
           .alignItems(VerticalAlign.Center)
 
           this.commentRichText(item.message, item.emotes, 14, 21, 8)
+          this.commentPictures(item)
 
           Row({ space: 16 }) {
             Text(item.timeText())
@@ -6155,6 +8598,9 @@ export struct VideoPage {
               }
             }
             .alignItems(VerticalAlign.Center)
+            .onClick(() => {
+              this.toggleCommentLike(item, false);
+            })
             // 共 N 条回复：移到时间 | 点赞同一行（时间|点赞|共N条回复|回复）
             if (item.rcount > 0) {
               Row({ space: 3 }) {
@@ -6304,7 +8750,8 @@ export struct VideoPage {
       } else {
         ForEach(this.nestedSubRows(), (row: SubRow) => {
           this.subCommentRow(row.item, root, row.depth)
-        }, (row: SubRow) => `sub_${row.item.rpid}_${row.depth}`)
+          // 同理带上点赞状态，否则楼中楼点赞后数字与高亮都不刷新
+        }, (row: SubRow) => `sub_${row.item.rpid}_${row.depth}_${row.item.liked ? 1 : 0}_${row.item.like}`)
 
         if (this.subLoading) {
           Row() {
@@ -6382,6 +8829,7 @@ export struct VideoPage {
         .alignItems(VerticalAlign.Center)
 
         this.commentRichText(sub.message, sub.emotes, 13, 19, 6)
+        this.commentPictures(sub)
 
         Row({ space: 14 }) {
           Text(sub.timeText())
@@ -6390,14 +8838,17 @@ export struct VideoPage {
           Row({ space: 2 }) {
             SymbolGlyph($r('sys.symbol.hand_thumbsup'))
               .fontSize(11)
-              .fontColor([$r('app.color.text_tertiary')])
+              .fontColor([sub.liked ? $r('app.color.brand_primary') : $r('app.color.text_tertiary')])
             if (sub.like > 0) {
               Text(`${sub.like}`)
                 .fontSize(10)
-                .fontColor($r('app.color.text_tertiary'))
+                .fontColor(sub.liked ? $r('app.color.brand_primary') : $r('app.color.text_tertiary'))
             }
           }
           .alignItems(VerticalAlign.Center)
+          .onClick(() => {
+            this.toggleCommentLike(sub, true);
+          })
           Text('回复')
             .fontSize(10)
             .fontColor($r('app.color.text_secondary'))
@@ -6413,7 +8864,10 @@ export struct VideoPage {
     }
     .width('100%')
     // 嵌套回复按层级右移，视觉上能看出「这条是回上面那一条的」
-    .padding({ left: depth * 20, top: 6, bottom: 6 })
+    .padding({ left: depth * 20 + (this.focusedSubRpid === sub.rpid ? 6 : 0),
+      right: this.focusedSubRpid === sub.rpid ? 6 : 0, top: 6, bottom: 6 })
+    .backgroundColor(this.focusedSubRpid === sub.rpid ? $r('app.color.brand_tint') : Color.Transparent)
+    .borderRadius(this.focusedSubRpid === sub.rpid ? 8 : 0)
     .alignItems(VerticalAlign.Top)
     // 长按子回复同样弹操作面板
     .gesture(LongPressGesture({ repeat: false, duration: 420 })
@@ -6457,7 +8911,11 @@ export struct VideoPage {
               ListItem() {
                 this.commentRow(item)
               }
-            }, (item: VideoComment) => `cmt_${item.rpid}`)
+              // key 里要带上点赞状态：ForEach 只按 key 复用节点，key 不变则
+              // 已有点赞的评论点了赞、数字变了也不会重建，看着就是「点赞没反应」。
+              // commentLikeTick 让楼中楼点赞也能带动整行重建（子列表在带参 Builder 里）。
+            }, (item: VideoComment) =>
+              `cmt_${item.rpid}_${item.liked ? 1 : 0}_${item.like}_${this.commentLikeTick}`)
 
             ListItem() {
               if (this.commentsLoading) {
@@ -6535,55 +8993,129 @@ export struct VideoPage {
     .onClick(action)
   }
 
-  /** 输入卡下方的面板：表情 / @ 二选一，点选后按光标插入文本 */
+  /**
+   * 输入卡里的待发配图条（V2.1.8）。
+   *
+   * 缩略图用本地 uri 先显示（不等上传），上传中转圈、失败标红并可点掉重选；
+   * 右端固定一个「+」补图位，满 9 张后消失（b 站一条评论最多 9 图）。
+   */
+  @Builder
+  composerPictureStrip() {
+    if (this.composerPics.length > 0) {
+      Scroll() {
+        Row({ space: 8 }) {
+          ForEach(this.composerPics, (pic: ComposerPicture, index: number) => {
+            Stack({ alignContent: Alignment.TopEnd }) {
+              Image(pic.url.length > 0 ? pic.url : pic.uri)
+                .width(56)
+                .height(56)
+                .objectFit(ImageFit.Cover)
+                .borderRadius(8)
+                .alt($r('app.color.bg_field'))
+                .draggable(false)
+
+              if (pic.uploading) {
+                Column() {
+                  LoadingProgress()
+                    .width(20)
+                    .height(20)
+                    .color(Color.White)
+                }
+                .width(56)
+                .height(56)
+                .justifyContent(FlexAlign.Center)
+                .backgroundColor('#66000000')
+                .borderRadius(8)
+              } else if (pic.failed) {
+                Column() {
+                  SymbolGlyph($r('sys.symbol.exclamationmark_triangle'))
+                    .fontSize(18)
+                    .fontColor([Color.White])
+                }
+                .width(56)
+                .height(56)
+                .justifyContent(FlexAlign.Center)
+                .backgroundColor('#99000000')
+                .borderRadius(8)
+              }
+
+              // 右上角删除角标：上传中也允许点，只是结果不再采用
+              Row() {
+                SymbolGlyph($r('sys.symbol.xmark'))
+                  .fontSize(10)
+                  .fontColor([Color.White])
+              }
+              .width(18)
+              .height(18)
+              .justifyContent(FlexAlign.Center)
+              .backgroundColor('#99000000')
+              .borderRadius(9)
+              .offset({ x: 5, y: -5 })
+              .onClick(() => {
+                this.removeComposerPicture(index);
+              })
+            }
+            .width(56)
+            .height(56)
+          }, (pic: ComposerPicture, index: number) => `cpick_${index}_${pic.url.length}_${pic.uploading}_${pic.failed}`)
+
+          if (this.composerPics.length < COMMENT_PICTURE_MAX) {
+            Row() {
+              SymbolGlyph($r('sys.symbol.plus'))
+                .fontSize(18)
+                .fontColor([$r('app.color.text_tertiary')])
+            }
+            .width(56)
+            .height(56)
+            .justifyContent(FlexAlign.Center)
+            .backgroundColor($r('app.color.bg_field'))
+            .borderRadius(8)
+            .onClick(() => {
+              this.pickComposerPictures();
+            })
+          }
+        }
+        .alignItems(VerticalAlign.Center)
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .height(60)
+      .align(Alignment.Start)
+    }
+  }
+
+  /** 输入卡下方的面板：表情，点选后按光标插入文本（V2.1.9：取消 @ 候选面板） */
   @Builder
   composerPanelArea() {
     Scroll() {
       Flex({ wrap: FlexWrap.Wrap }) {
-        if (this.composerPanel === 'emoji') {
-          if (this.composerEmotes.length > 0) {
-            // 图片版表情：接口 / 评论里拿到的地址，点一下插入 `[名称]`
-            ForEach(this.composerEmotes, (em: CommentEmote) => {
-              Image(em.url)
-                .width(32)
-                .height(32)
-                .objectFit(ImageFit.Contain)
-                .draggable(false)
-                .margin({ right: 8, bottom: 8 })
-                .onClick(() => {
-                  this.insertChunk(em.text);
-                })
-            }, (em: CommentEmote) => `emote_${em.text}`)
-          } else {
-            ForEach(COMPOSER_EMOJIS, (item: string) => {
-              Text(`[${item}]`)
-                .fontSize(13)
-                .fontColor($r('app.color.text_secondary'))
-                .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                .backgroundColor($r('app.color.bg_field'))
-                .borderRadius(8)
-                .margin({ right: 6, bottom: 6 })
-                .onClick(() => {
-                  this.insertChunk(`[${item}]`);
-                })
-            }, (item: string) => `emoji_${item}`)
-          }
+        if (this.composerEmotes.length > 0) {
+          // 图片版表情：接口 / 评论里拿到的地址，点一下插入 `[名称]`
+          ForEach(this.composerEmotes, (em: CommentEmote) => {
+            Image(em.url)
+              .width(32)
+              .height(32)
+              .objectFit(ImageFit.Contain)
+              .draggable(false)
+              .margin({ right: 8, bottom: 8 })
+              .onClick(() => {
+                this.insertChunk(em.text);
+              })
+          }, (em: CommentEmote) => `emote_${em.text}`)
         } else {
-          ForEach(this.mentionNames(), (name: string) => {
-            Text(`@${name}`)
+          ForEach(COMPOSER_EMOJIS, (item: string) => {
+            Text(`[${item}]`)
               .fontSize(13)
               .fontColor($r('app.color.text_secondary'))
               .padding({ left: 10, right: 10, top: 6, bottom: 6 })
               .backgroundColor($r('app.color.bg_field'))
               .borderRadius(8)
               .margin({ right: 6, bottom: 6 })
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .constraintSize({ maxWidth: '60%' })
               .onClick(() => {
-                this.insertChunk(`@${name} `);
+                this.insertChunk(`[${item}]`);
               })
-          }, (name: string) => `mention_${name}`)
+          }, (item: string) => `emoji_${item}`)
         }
       }
       .width('100%')
@@ -6616,42 +9148,119 @@ export struct VideoPage {
           .width('100%')
           .alignItems(VerticalAlign.Center)
 
-          TextArea({ text: this.composerText, placeholder: '善语结善缘，恶言伤人心' })
+          // V2.1.9 @ 搜索：搜索框浮在输入框上方，用户头像在搜索框与输入框之间
+          if (this.mentionSearchVisible) {
+            Column({ space: 6 }) {
+              TextInput({ text: this.mentionKeyword, placeholder: '搜索要 @ 的用户', controller: this.mentionSearchController })
+                .fontSize(14)
+                .backgroundColor($r('app.color.bg_field'))
+                .borderRadius(8)
+                .height(38)
+                .onChange((value: string) => {
+                  this.mentionKeyword = value;
+                  this.searchMentionUsers(value);
+                })
+              if (this.mentionLoading && this.mentionUsers.length === 0) {
+                Text('搜索中…')
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_tertiary'))
+                  .padding({ top: 4, bottom: 4 })
+              } else if (this.mentionUsers.length > 0) {
+                Scroll() {
+                  Row({ space: 12 }) {
+                    ForEach(this.mentionUsers, (user: SearchUser) => {
+                      Column({ space: 4 }) {
+                        if (user.face.length > 0) {
+                          Image(user.face)
+                            .width(40)
+                            .height(40)
+                            .borderRadius(20)
+                            .objectFit(ImageFit.Cover)
+                        } else {
+                          Text(user.uname.substring(0, 1))
+                            .fontSize(18)
+                            .fontColor($r('app.color.text_on_brand'))
+                            .width(40)
+                            .height(40)
+                            .borderRadius(20)
+                            .textAlign(TextAlign.Center)
+                            .backgroundColor($r('app.color.brand_primary'))
+                        }
+                        Text(user.uname)
+                          .fontSize(11)
+                          .fontColor($r('app.color.text_secondary'))
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .width(48)
+                          .textAlign(TextAlign.Center)
+                      }
+                      .onClick(() => this.pickMentionUser(user))
+                    }, (user: SearchUser) => `mention_${user.mid}`)
+                  }
+                  .alignItems(VerticalAlign.Top)
+                }
+                .scrollable(ScrollDirection.Horizontal)
+                .scrollBar(BarState.Off)
+                .height(72)
+              } else {
+                Text('无匹配用户')
+                  .fontSize(12)
+                  .fontColor($r('app.color.text_tertiary'))
+                  .padding({ top: 4, bottom: 4 })
+              }
+            }
+            .width('100%')
+            .padding(8)
+            .backgroundColor($r('app.color.bg_card'))
+            .borderRadius(10)
+          }
+
+          RichEditor({ controller: this.composerController })
             .id(COMPOSER_INPUT_ID)
-            .placeholderColor($r('app.color.text_tertiary'))
-            .placeholderFont({ size: 14 })
-            .fontSize(14)
-            .fontColor($r('app.color.text_primary'))
+            .placeholder('善语结善缘，恶言伤人心', {
+              font: { size: 14 },
+              fontColor: $r('app.color.text_tertiary')
+            })
+            .caretColor($r('app.color.brand_primary'))
             .backgroundColor($r('app.color.bg_field'))
             .borderRadius(10)
             .height(84)
-            .padding(10)
+            .padding({ left: 10, right: 10, top: 8, bottom: 8 })
             .onFocus(() => {
               // 键盘起来时面板必须让位，否则两者叠在一起
               this.composerPanel = '';
             })
-            .onTextSelectionChange((start: number, end: number) => {
-              this.selStart = start;
-              this.selEnd = end;
+            .onSelectionChange((range: RichEditorRange) => {
+              this.selStart = range.start ?? -1;
+              this.selEnd = range.end ?? -1;
+              // V2.1.9 @搜索：用户 IME 输入不触发 onContentChanged（仅 backend 改文本触发），
+              // 但 caret 移动会触发 onSelectionChange，因此在这里同步纯文本并检测 @ 触发。
+              this.syncComposerText();
+              this.detectMentionTrigger();
             })
-            .onChange((value: string) => {
-              this.composerText = value;
+            .onAppear(() => {
+              try {
+                this.composerController.setStyledString(new StyledString(''));
+              } catch (err) {
+                // 编辑器已挂载时可忽略
+              }
             })
 
           if (this.composerPanel.length > 0) {
             this.composerPanelArea()
           }
 
-          // 工具条：左侧四个入口（表情 / 图片 / @ / 插入内容），右侧发送
+          // 待发配图：横排缩略图（上传中转圈 / 失败标红 / 右上角删除）
+          this.composerPictureStrip()
+
+          // 工具条：左侧三个入口（表情 / 图片 / 插入内容），右侧发送
+          // V2.1.9：参考 pilinara，取消 @ 的底部候选提示词面板，@ 作为普通文本直接输入
           Row({ space: 2 }) {
             this.composerToolIcon($r('sys.symbol.face_smiling'), this.composerPanel === 'emoji', () => {
               this.toggleComposerPanel('emoji');
             })
-            this.composerToolIcon($r('sys.symbol.picture'), false, () => {
-              this.toast('图片评论待接入');
-            })
-            this.composerToolIcon($r('sys.symbol.at'), this.composerPanel === 'mention', () => {
-              this.toggleComposerPanel('mention');
+            this.composerToolIcon($r('sys.symbol.picture'), this.composerPics.length > 0, () => {
+              this.pickComposerPictures();
             })
             this.composerToolIcon($r('sys.symbol.plus'), false, () => {
               this.toast('插入内容待接入');
@@ -6812,20 +9421,16 @@ export struct VideoPage {
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
                   .constraintSize({ maxWidth: '46%' })
               }
-              if (this.recommendCard.viewText.length > 0) {
-                Text(this.recommendCard.viewText)
-                  .fontSize(11)
-                  .fontColor($r('app.color.text_on_media'))
-                  .opacity(0.7)
-                  .maxLines(1)
-              }
-              if (this.recommendCard.danmuText.length > 0) {
-                Text(this.recommendCard.danmuText)
-                  .fontSize(11)
-                  .fontColor($r('app.color.text_on_media'))
-                  .opacity(0.7)
-                  .maxLines(1)
-              }
+              VideoStats({
+                play: this.recommendCard.viewText,
+                danmu: this.recommendCard.danmuText,
+                coin: this.recommendCard.coinText ?? '',
+                iconSize: 11,
+                textSize: 11,
+                tint: $r('app.color.text_on_media'),
+                gap: 8
+              })
+                .opacity(0.7)
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)
@@ -6896,12 +9501,16 @@ export struct VideoPage {
         this.authorBlock()
         this.titleRow()
         this.metaRow()
+        // V2.1.6：标签挂在简介区里，随简介一起（不展开时也看得到，省得标签被折叠藏起来）
+        this.tagRow()
         // 简介紧跟在「播放量 · 弹幕数」这一行下面展开，不再压到互动行之后
         if (this.briefExpanded) {
           this.briefBlock()
           Divider().color($r('app.color.divider'))
         }
         this.actionRow()
+        // V2.1.6：合集排在互动行下面、相关推荐上面
+        this.seasonBlock()
         this.recommendBlock()
         Row()
           .width('100%')
@@ -6997,7 +9606,7 @@ export struct VideoPage {
   }
 
   build() {
-    HdsNavDestination() {
+    NavDestination() {
       Stack({ alignContent: Alignment.Top }) {
         // 单一结构：画布始终是 Column 的第一个子节点，全屏/竖屏摆放只改高度、不切分支。
         // 若用 if/else 两套分支，XComponent 会被销毁重建 → 重新 prepare → 播放回到 0 秒。
@@ -7050,8 +9659,23 @@ export struct VideoPage {
           this.portraitOverlay()
         }
 
+        // 全屏锁定按钮（V2.2.3 补充）
+        this.fullscreenLockButton()
+
         // 评论输入浮层：盖住整页，含标题栏区域（本页 hideTitleBar）
         this.commentComposer()
+
+        // 评论配图全屏预览（V2.1.8）：黑底 + 左右滑 + 页码 / 分享 / 下载
+        if (this.viewerVisible) {
+          CommentImageViewer({
+            images: this.viewerImages,
+            startIndex: this.viewerIndex,
+            topInset: this.topInset,
+            onClose: () => {
+              this.closePictureViewer();
+            }
+          })
+        }
 
         // 弹幕输入浮层（独立于评论区，竖屏连播里也能直接发）
         this.danmakuComposer()
@@ -7062,9 +9686,10 @@ export struct VideoPage {
       // 底部弹层统一交给系统半模态（评论长按 / 收藏夹 / 播放设置）：
       // 系统自带下滑关闭、点蒙层关闭、返回键关闭与圆角阴影，不需要自己铺遮罩。
       .bindSheet($$this.sheetVisible, this.sheetContent(), {
-        // 收藏夹是两列封面墙，给固定高度内部滚动；
+        // 收藏夹是两列封面墙、合集是一长串选集，都给固定高度内部滚动；
         // 播放设置与评论操作按内容自适应——设置面板里的滚动区自己限了 470vp，撑不到整屏
-        height: this.sheetKind === SHEET_FAV ? '72%' : SheetSize.FIT_CONTENT,
+        height: this.sheetKind === SHEET_FAV ? '72%'
+          : (this.sheetKind === SHEET_SEASON ? '76%' : SheetSize.FIT_CONTENT),
         dragBar: true,
         showClose: false,
         preferType: SheetType.BOTTOM,
@@ -7087,11 +9712,13 @@ export struct VideoPage {
     }
     .hideTitleBar(true)
     .hideBackButton(true)
-    // 系统返回键也按「设置面板 → 全屏 → 竖屏 → 退出播放页」的层次走，
-    // 否则竖屏里按返回会直接回首页（之前只把顶栏返回按钮接上了 onBack）
+    // V2.2.3：系统返回键 / 手势返回与顶栏返回按钮同一套层次：
+    // 「设置面板 → 竖屏 →（回普通播放页）→ 横屏（普通播放页）→ 起小窗并退到推荐页」。
+    // 竖屏里返回先回到这条视频的普通播放页（不再直接起小窗）；普通播放页返回才 backFromNormalPage()。
     .onBackPressed(() => {
       if (this.fullscreen) {
-        this.backToPiP();
+        // V2.2.3：全屏返回只退一级（回普通播放页 / 竖屏连播），不直接起小窗退页
+        this.restorePortrait();
         return true;
       }
       if (this.portraitMode) {
@@ -7099,24 +9726,37 @@ export struct VideoPage {
           this.closeSheet();
           return true;
         }
-        this.backToPiP();
+        this.exitPortraitToNormal();
         return true;
       }
-      return false;
+      // 普通播放页：小窗可用时由本页自己起窗并出栈；不可用时停声后自行出栈
+      this.backFromNormalPage();
+      return true;
     })
     // 推荐视频 / 随机连播是「压栈」打开的：本页被盖住时先暂停，返回时再接着播
     .onHidden(() => {
+      console.info(`MuLiVideo onHidden pip=${this.pipActive} pushed=${this.pushedChild} playing=${this.player.isPlaying} page=${this.pipPageId}`);
+      // 记下隐藏时刻：退桌面的 onHidden 可能早于/晚于 onBackground，两者都算「当前页」（V2.1.7）
+      this.hiddenAtMs = Date.now();
       // 进画中画时页面同样会 hidden：小窗里画面还得继续，不能在这儿暂停
       if (this.pipActive) {
         this.pageVisible = false;
         return;
       }
       if (this.pushedChild) {
-        // 被本页压栈的下一页盖住（推荐视频 / 随机连播 / UP 主页）：
-        // 暂停，并把「自动进小窗」撤掉 —— 否则旧页面虽然已经不可见，
-        // 系统仍会在退到桌面时把它拉进小窗，用户看到的就是「明明在播 B，小窗里却是 A」。
+        // 被本页压栈的下一页盖住（推荐视频 / 随机连播 / UP 主页）
         this.pushedChild = false;
         this.pageVisible = false;
+        if (this.pushWantsPiP && this.player.isPlaying && this.autoPiPWanted() && !this.pipSuppressed) {
+          // 进 UP 主页：视频继续播，转成小窗浮在主页上方（V2.1.7）
+          this.pushWantsPiP = false;
+          this.pipPlayingBefore = true;
+          this.enterPiP();
+          return;
+        }
+        this.pushWantsPiP = false;
+        // 暂停，并把「自动进小窗」撤掉 —— 否则旧页面虽然已经不可见，
+        // 系统仍会在退到桌面时把它拉进小窗，用户看到的就是「明明在播 B，小窗里却是 A」。
         this.disarmPiPAutoStart();
         // 一律按播放器真实状态停：@State 里的 playing 有可能没跟上，
         // 一旦漏停，被盖住的这一路就会在下面继续出声（两段视频同时播的另一个来源）
@@ -7127,17 +9767,46 @@ export struct VideoPage {
         return;
       }
       /**
-       * 走到这里说明不是本页压的栈 —— 那是应用退到桌面 / 切到别的应用（NavDestination 的
-       * onHidden 对这两种情况一视同仁）。此时**不能**暂停，也**不能**撤掉自动小窗的登记：
-       * 一撤系统就不拉小窗了，一暂停小窗里就是冻住的一帧 —— 这正是「退到桌面画中画起不来」的根因。
+       * 走到这里说明不是本页压的栈：要么应用退到桌面，要么本页被退掉（返回 / 手势返回）。
+       * NavDestination 的 onHidden 对这两种情况一视同仁，所以先按「可能是退后台」处理
+       * （不能暂停、不能撤自动小窗，否则退桌面时画中画起不来），
+       * 再用一次延迟复核：应用还在前台就说明是「退页」，立刻停声。
        */
-      this.appInBackground = true;
+      if (this.leavingPage) {
+        this.pageVisible = false;
+        return;
+      }
+      // 真正的「退到后台」由 EntryAbility 的 onBackground 广播（onAppBackground）负责，
+      // 这里不再自行置位：onHidden 已经分不清退页和退后台，先挂看门狗，再延迟复核。
       this.armHiddenWatchdog();
+      setTimeout(() => {
+        if (this.leavingPage || this.appInBackground || this.pipActive || this.pipStarting) {
+          return;
+        }
+        // 应用仍在前台、小窗也没起：这是被手势返回退掉的页面，别让声音留在推荐页上
+        console.info(`MuLiVideo page left (no pip): stop playback page=${this.pipPageId}`);
+        this.pauseForLeave();
+      }, 800);
     })
     .onShown(() => {
+      console.info(`MuLiVideo onShown pip=${this.pipActive} page=${this.pipPageId}`);
+      if (this.pipActive) {
+        // 小窗状态下点回应用 / 从 UP 主页返回：同一个播放器回到全屏，停小窗但不停播（V2.1.7）
+        console.info(`MuLiVideo onShown restore fullscreen page=${this.pipPageId}`);
+        this.pipActive = false;
+        this.pipStarting = false;
+        this.pipSuppressed = false;
+        this.pipPlayingBefore = false;
+        this.stopPiP();
+        this.pausedForPush = false;
+        this.player.ensureAudio();
+      }
       this.pushedChild = false;
+      this.leavingPage = false;
       this.appInBackground = false;
       this.pageVisible = true;
+      this.hiddenAtMs = 0;
+      this.hiddenWatchdogStrikes = 0;
       this.clearHiddenWatchdog();
       // 回到栈顶就接管播放权：万一下面那一路还留着，这里一并按住
       this.claimPlayback();
@@ -7147,6 +9816,8 @@ export struct VideoPage {
       }
       // 回到栈顶：按当前设置重新登记自动进小窗（设置里关掉时 armPiPAutoStart 自己会跳过）
       this.armPiPAutoStart();
+      // 从 UP 主页返回时关注态可能已经变了，重新核对一次作者栏
+      this.refreshAuthorFollow();
     })
     // 整页铺到屏幕上下沿：NavDestination 默认把状态栏和手势条两条让出来，
     // 露出的是窗口底色（#F5F6F7），上下各一条「白边」。这里让布局忽略安全区，

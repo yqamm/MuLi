@@ -1,9 +1,33 @@
 import { HdsNavDestination, HdsNavDestinationTitleMode, ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit';
 import { LengthMetrics } from '@kit.ArkUI';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { promptAction } from '@kit.ArkUI';
 import { MaterialScope } from '../common/Materials';
 import { CARD_RADIUS, PAGE_PADDING } from '../common/DesignSpec';
 import { AppVersion } from '../common/AppVersion';
 import { AuthService, AuthDiagLine } from '../services/AuthService';
+
+/** 项目帮助条目（V2.2.1）：帮助者名 + 仓库链接占位 */
+class HelperEntry {
+  name: string;
+  repo: string;
+
+  constructor(name: string, repo: string) {
+    this.name = name;
+    this.repo = repo;
+  }
+}
+
+/** 跳转链接条目（V2.2.1） */
+class LinkEntry {
+  label: string;
+  url: string;
+
+  constructor(label: string, url: string) {
+    this.label = label;
+    this.url = url;
+  }
+}
 
 /**
  * 关于沐哩（二级路由 name = 'about'，入口在「我的 → 关于沐哩」）。
@@ -20,6 +44,8 @@ export struct AboutPage {
   @State running: boolean = false;
   @State diagnosed: boolean = false;
   @State lines: Array<AuthDiagLine> = [];
+  /** 本页展开卡当前展开的条目 key（'' = 全部收起） */
+  @State expandedKey: string = '';
   private scroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
@@ -156,20 +182,149 @@ export struct AboutPage {
     .alignItems(HorizontalAlign.Start)
   }
 
+  /** 项目帮助条目：左侧帮助者名，右侧仓库链接（链接后续由维护者补齐） */
+  private helperEntries(): Array<HelperEntry> {
+    return [
+      new HelperEntry('PiliNara', 'github.com/…/PiliNara')
+    ];
+  }
+
+  /** 跳转链接条目（V2.2.1） */
+  private linkEntries(): Array<LinkEntry> {
+    return [
+      new LinkEntry('开源仓库', 'https://github.com/yqamm/MuLi'),
+      new LinkEntry('下载地址', 'https://github.com/yqamm/MuLi/release'),
+      new LinkEntry('意见反馈', 'https://github.com/yqamm/MuLi/discussion'),
+      new LinkEntry('交流群聊', 'https://qm.qq.com/q/jAxpBoc2xq')
+    ];
+  }
+
+  /** 用系统剪贴板复制链接并提示（工程内已有 want 打开浏览器的先例，见 WebLinkPage） */
+  private copyLink(label: string, url: string): void {
+    try {
+      const pasteData: pasteboard.PasteData = pasteboard.createData(
+        pasteboard.MIMETYPE_TEXT_PLAIN, url);
+      const systemPasteboard: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
+      systemPasteboard.setData(pasteData).then(() => {
+        promptAction.showToast({ message: `${label}链接已复制` });
+      }).catch(() => {
+        promptAction.showToast({ message: '复制失败' });
+      });
+    } catch (err) {
+      promptAction.showToast({ message: '复制失败' });
+    }
+  }
+
+  /** 单条跳转链接卡：图标 + 名称 + 右箭头，点击复制链接 */
   @Builder
-  infoCard() {
-    Column({ space: 10 }) {
-      Text('本应用所有内容均来自哔哩哔哩公开接口，版权归原作者与平台所有；' +
-        '登录态仅保存在本机，不经过任何第三方服务器。')
-        .fontSize(11)
-        .lineHeight(17)
-        .fontColor($r('app.color.text_tertiary'))
+  linkRow(entry: LinkEntry, isLast: boolean) {
+    Row({ space: 10 }) {
+      SymbolGlyph($r('sys.symbol.link'))
+        .fontSize(16)
+        .fontColor([$r('app.color.brand_primary')])
+      Text(entry.label)
+        .fontSize(14)
+        .fontColor($r('app.color.text_primary'))
+      Blank()
+      SymbolGlyph($r('sys.symbol.chevron_right'))
+        .fontSize(12)
+        .fontColor([$r('app.color.text_tertiary')])
     }
     .width('100%')
-    .padding(14)
+    .height(46)
+    .padding({ left: 14, right: 14 })
+    .alignItems(VerticalAlign.Center)
+    .onClick(() => {
+      this.copyLink(entry.label, entry.url);
+    })
+  }
+
+  /** 跳转卡片组（V2.2.1） */
+  @Builder
+  linkCard() {
+    Column() {
+      ForEach(this.linkEntries(), (entry: LinkEntry, idx: number) => {
+        this.linkRow(entry, idx === this.linkEntries().length - 1)
+      }, (entry: LinkEntry) => entry.label)
+    }
+    .width('100%')
     .backgroundColor($r('app.color.bg_card'))
     .borderRadius(CARD_RADIUS)
+    .clip(true)
+  }
+
+  /** 本页展开卡（样式参考更新日志：卡片只写条目，点击右侧箭头向下展开） */
+  @Builder
+  expandCard() {
+    Column() {
+      this.expandRow('特别声明', 'statement')
+      if (this.expandedKey === 'statement') {
+        Text('本应用所有内容均来自哔哩哔哩公开接口，版权归原作者与平台所有；' +
+          '登录态仅保存在本机，不经过任何第三方服务器。')
+          .fontSize(12)
+          .lineHeight(19)
+          .fontColor($r('app.color.text_secondary'))
+          .padding({ left: 14, right: 14 })
+          .width('100%')
+      }
+
+      this.expandRow('项目帮助', 'helpers')
+      if (this.expandedKey === 'helpers') {
+        Column() {
+          ForEach(this.helperEntries(), (h: HelperEntry) => {
+            Row() {
+              Text(h.name)
+                .fontSize(12)
+                .fontColor($r('app.color.text_primary'))
+              Blank()
+              Text(h.repo)
+                .fontSize(11)
+                .fontColor($r('app.color.brand_primary'))
+            }
+            .width('100%')
+            .padding({ left: 14, right: 14, top: 4, bottom: 4 })
+          }, (h: HelperEntry) => h.name)
+        }
+        .width('100%')
+        .padding({ top: 2, bottom: 6 })
+      }
+
+      this.expandRow('开源协议', 'license')
+      if (this.expandedKey === 'license') {
+        Text('本项目采用 Apache License 3.0 协议开源。')
+          .fontSize(12)
+          .lineHeight(19)
+          .fontColor($r('app.color.text_secondary'))
+          .padding({ left: 14, right: 14 })
+          .width('100%')
+      }
+    }
+    .width('100%')
+    .backgroundColor($r('app.color.bg_card'))
+    .borderRadius(CARD_RADIUS)
+    .clip(true)
     .alignItems(HorizontalAlign.Start)
+  }
+
+  /** 展开卡单行：条目名 + 右侧箭头（展开时旋转），整行可点 */
+  @Builder
+  expandRow(label: string, key: string) {
+    Row() {
+      Text(label)
+        .fontSize(14)
+        .fontColor($r('app.color.text_primary'))
+      Blank()
+      SymbolGlyph(this.expandedKey === key ? $r('sys.symbol.chevron_up') : $r('sys.symbol.chevron_down'))
+        .fontSize(12)
+        .fontColor([$r('app.color.text_tertiary')])
+    }
+    .width('100%')
+    .height(46)
+    .padding({ left: 14, right: 14 })
+    .alignItems(VerticalAlign.Center)
+    .onClick(() => {
+      this.expandedKey = this.expandedKey === key ? '' : key;
+    })
   }
 
   build() {
@@ -182,7 +337,8 @@ export struct AboutPage {
 
           this.headerCard()
           this.diagCard()
-          this.infoCard()
+          this.linkCard()
+          this.expandCard()
 
           Text('沐哩 MuLi · 非官方客户端')
             .width('100%')

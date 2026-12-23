@@ -28,15 +28,32 @@ export class PlayerPrefs {
   /** 弹幕显示区域 / 不透明度（占画面高度比例） */
   static readonly DANMAKU_RATIOS: Array<number> = [0.25, 0.5, 0.75, 1];
   static readonly RATIO_LABELS: Array<string> = ['25%', '50%', '75%', '100%'];
-  /** 弹幕字号（vp） */
-  static readonly DANMAKU_SIZES: Array<number> = [14, 18, 22, 26];
+  /**
+   * 弹幕字号（vp）。
+   *
+   * V2.1.6 调整：原来 14 / 18 / 22 / 26 相邻档差 4vp，最大档比最小档大 86%，
+   * 一档跨度过大（「标准」看着就像「大」）。现在把原「小」的 14 定为标准档，
+   * 四档收敛成 12 / 14 / 16 / 18（相邻 2vp），并且夹在 [12,18] 之间。
+   */
+  static readonly DANMAKU_SIZES: Array<number> = [12, 14, 16, 18];
   static readonly SIZE_LABELS: Array<string> = ['小', '标准', '大', '特大'];
+  /** 标准档字号（老版本存的是 18，加载时会被吸到最近的档位） */
+  static readonly DANMAKU_SIZE_DEFAULT: number = 14;
   /** 弹幕滚动速度（相对倍率，越大越快） */
   static readonly DANMAKU_SPEEDS: Array<number> = [0.6, 1, 1.6, 2.4];
   static readonly SPEED_LABELS: Array<string> = ['慢', '中', '快', '极快'];
 
-  /** 视频播放模式：0 单集循环 / 1 随机连播 / 2 停止推荐 */
+  /** 视频播放模式（横屏）：0 单集循环 / 1 随机连播 / 2 停止推荐 */
   static readonly PLAY_MODE_LABELS: Array<string> = ['单集循环', '随机连播', '停止推荐'];
+  /**
+   * 竖屏播放模式（V2.1.9）：0 单集循环 / 1 随机连播 / 2 合集连播 / 3 合集循环。
+   * 默认 1 随机连播。四项都在设置菜单里显示，否则切到别的模式后无法再切回随机连播。
+   * 值通过 PORTRAIT_PLAY_MODE_VALUES 映射，避免下标与枚举错位。
+   */
+  static readonly PORTRAIT_PLAY_MODE_LABELS: Array<string> = ['单集循环', '随机连播', '合集连播', '合集循环'];
+  static readonly PORTRAIT_PLAY_MODE_VALUES: Array<number> = [0, 1, 2, 3];
+  /** 全屏模式锁定图标位置（V2.2.3 补充）：0 左侧 / 1 右侧，默认左侧 */
+  static readonly LOCK_POS_LABELS: Array<string> = ['左侧', '右侧'];
 
   quality: number = 0;
   /** 终端继续播放：上次播放到的位置按 bvid 记录，下次进入自动续播 */
@@ -45,15 +62,21 @@ export class PlayerPrefs {
   quickGestures: boolean = true;
   longPressSpeed: number = 2;
   playMode: number = 2;
+  /** 竖屏播放模式，默认 1 随机连播（不显示在菜单里） */
+  portraitPlayMode: number = 1;
+  /** 全屏模式锁定图标位置：0 左侧 / 1 右侧（V2.2.3 补充） */
+  lockPos: number = 0;
   danmakuOn: boolean = true;
   danmakuArea: number = 1;
   danmakuOpacity: number = 1;
-  danmakuSize: number = 18;
+  danmakuSize: number = PlayerPrefs.DANMAKU_SIZE_DEFAULT;
   danmakuSpeed: number = 1;
   /** 推荐视频过滤词：中文逗号分隔，命中标题的推荐视频不再出现在播放页推荐里 */
   filterRecommend: string = '';
   /** 视频弹幕过滤词：中文逗号分隔，命中的弹幕不上屏 */
   filterDanmaku: string = '';
+  /** 空降助手启用分类（V2.2.1）：逗号分隔的 category 串，默认三大主流类全开 */
+  sbCategories: string = 'sponsor,selfpromo,interaction';
 
   static async load(context: common.UIAbilityContext): Promise<PlayerPrefs> {
     const result: PlayerPrefs = new PlayerPrefs();
@@ -65,13 +88,16 @@ export class PlayerPrefs {
       result.quickGestures = store.getSync('quick_gestures', true) as boolean;
       result.longPressSpeed = store.getSync('long_press_speed', 2) as number;
       result.playMode = store.getSync('play_mode', 2) as number;
+      result.portraitPlayMode = store.getSync('portrait_play_mode', 1) as number;
+      result.lockPos = store.getSync('lock_pos', 0) as number;
       result.danmakuOn = store.getSync('danmaku_on', true) as boolean;
       result.danmakuArea = store.getSync('danmaku_area', 1) as number;
       result.danmakuOpacity = store.getSync('danmaku_opacity', 1) as number;
-      result.danmakuSize = store.getSync('danmaku_size', 18) as number;
+      result.danmakuSize = PlayerPrefs.snapSize(store.getSync('danmaku_size', PlayerPrefs.DANMAKU_SIZE_DEFAULT) as number);
       result.danmakuSpeed = store.getSync('danmaku_speed', 1) as number;
       result.filterRecommend = store.getSync('filter_recommend', '') as string;
       result.filterDanmaku = store.getSync('filter_danmaku', '') as string;
+      result.sbCategories = store.getSync('sb_categories', 'sponsor,selfpromo,interaction') as string;
     } catch (err) {
       console.warn(`MuLiPrefs load failed: ${String(err)}`);
     }
@@ -105,6 +131,10 @@ export class PlayerPrefs {
         return 'long_press_speed';
       case 'playMode':
         return 'play_mode';
+      case 'portraitPlayMode':
+        return 'portrait_play_mode';
+      case 'lockPos':
+        return 'lock_pos';
       case 'danmakuOn':
         return 'danmaku_on';
       case 'danmakuArea':
@@ -119,9 +149,29 @@ export class PlayerPrefs {
         return 'filter_recommend';
       case 'filterDanmaku':
         return 'filter_danmaku';
+      case 'sbCategories':
+        return 'sb_categories';
       default:
         return key;
     }
+  }
+
+  /**
+   * 把磁盘上的字号吸到当前档位表里（V2.1.6 改过档位：老值 18/22/26 不能直接用）。
+   * 取最近的档位，宁可小一点也不要突然变大。
+   */
+  static snapSize(value: number): number {
+    let best: number = PlayerPrefs.DANMAKU_SIZE_DEFAULT;
+    let bestGap: number = Number.MAX_VALUE;
+    for (let i = 0; i < PlayerPrefs.DANMAKU_SIZES.length; i++) {
+      const size: number = PlayerPrefs.DANMAKU_SIZES[i];
+      const gap: number = Math.abs(size - value);
+      if (gap < bestGap) {
+        bestGap = gap;
+        best = size;
+      }
+    }
+    return best;
   }
 
   /**
@@ -152,6 +202,19 @@ export class PlayerPrefs {
       }
     }
     return false;
+  }
+
+  /** 空降分类串 → 启用列表（V2.2.1）：英文逗号分隔，去空 */
+  static sbCategoryList(text: string): Array<string> {
+    const out: Array<string> = [];
+    const parts: Array<string> = text.split(',');
+    for (let i = 0; i < parts.length; i++) {
+      const c: string = parts[i].trim();
+      if (c.length > 0 && out.indexOf(c) < 0) {
+        out.push(c);
+      }
+    }
+    return out;
   }
 
   /** 进度按 bvid 存储：key 形如 progress_BV1xx，仅断点续播开启时读写 */

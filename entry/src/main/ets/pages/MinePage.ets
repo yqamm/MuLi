@@ -7,7 +7,7 @@ import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { uiMaterial } from '@kit.ArkUI';
-import { UserProfile } from '../model/BiliModels';
+import { RelationOpenParam, UserProfile } from '../model/BiliModels';
 import { AuthService } from '../services/AuthService';
 import { AppPrefs } from '../services/AppPrefs';
 import { plainCount } from '../common/Format';
@@ -125,6 +125,19 @@ export struct MinePage {
     if (this.pathStack !== undefined) {
       pushParamPage(this.pathStack, 'library', kind);
     }
+  }
+
+  /** 粉丝 / 关注：进关注页（kind = 'fans' / 'following'，mid 留空看自己的） */
+  private openRelation(kind: string): void {
+    if (this.pathStack === undefined) {
+      return;
+    }
+    if (!this.loggedIn()) {
+      this.notify('请先登录');
+      this.pathStack.pushPathByName('login', '');
+      return;
+    }
+    pushParamPage(this.pathStack, 'relation', new RelationOpenParam(kind, this.profile.mid));
   }
 
   private openAbout(): void {
@@ -489,7 +502,7 @@ export struct MinePage {
   // ---------- 社交卡 ----------
 
   @Builder
-  socialItem(value: string, label: string) {
+  socialItem(value: string, label: string, kind: string) {
     Column({ space: 4 }) {
       Text(value)
         .fontSize(16)
@@ -502,24 +515,28 @@ export struct MinePage {
     .layoutWeight(1)
     .alignItems(HorizontalAlign.Center)
     .onClick(() => {
-      this.notify(`${label}：待建设`);
+      if (kind.length > 0) {
+        this.openRelation(kind);
+      } else {
+        this.notify(`${label}：待建设`);
+      }
     })
   }
 
   @Builder
   socialCard() {
     Row() {
-      this.socialItem(plainCount(this.profile.follower), '粉丝')
+      this.socialItem(plainCount(this.profile.follower), '粉丝', 'fans')
       Divider()
         .vertical(true)
         .height(24)
         .color($r('app.color.divider'))
-      this.socialItem(plainCount(this.profile.following), '关注')
+      this.socialItem(plainCount(this.profile.following), '关注', 'following')
       Divider()
         .vertical(true)
         .height(24)
         .color($r('app.color.divider'))
-      this.socialItem(plainCount(this.profile.likes), '获赞')
+      this.socialItem(plainCount(this.profile.likes), '获赞', '')
     }
     .width('100%')
     .padding({ top: 14, bottom: 14 })

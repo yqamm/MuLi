@@ -2,6 +2,8 @@ import { BiliHttp, J } from './BiliHttp';
 import { VideoCard } from '../model/BiliModels';
 import { shortCount } from '../common/Format';
 import { AppPrefs } from './AppPrefs';
+import { RecommendProfile } from './RecommendProfile';
+import { SearchBatch, SearchService } from './SearchService';
 
 const TAG = 'MuLiRcmd';
 
@@ -11,14 +13,67 @@ const TAG = 'MuLiRcmd';
  * fresh_idx 与 fresh_idx_1h 必须同步递增，否则服务端会返回重复内容。
  */
 export class RecommendService {
-  /** 拉一页推荐，返回卡片列表（失败时抛出带说明的异常）；pageSize 决定一次拉多少条 */
+  /**
+   * 拉一页推荐（V2.2.2 起带「看过去重 + 偏好排序 + 标签补流」）。
+   *
+   * 服务端 rcmd 接口不认用户标签，只按账号给固定的一池内容 —— 这就是
+   * 「每次打开软件首页大半重复」的根因。这里在客户端做的三件事：
+   * 1. 过滤 RecommendProfile 里最近 7 天展示过的稿件（看过的不会再出现）；
+   * 2. 一页不够就往后多翻两页 / 按偏好标签调搜索接口补流；
+   * 3. 候选按观看历史标签的权重重新排序（命中偏好的排前面）。
+   */
   static async load(freshIdx: number, pageSize: number = 12): Promise<Array<VideoCard>> {
+    const want: number = pageSize > 0 ? pageSize : 12;
+    await RecommendProfile.whenReady();
+    const base: Array<VideoCard> = await RecommendService.requestRcmd(freshIdx, want);
+    const picked: Array<VideoCard> = [];
+    RecommendService.mergeFresh(picked, base, want);
+    // 服务端一页里看过 / 重复的太多时，再向后多翻两页补齐
+    let offset: number = 1;
+    while (picked.length < want && offset <= 2) {
+      try {
+        const more: Array<VideoCard> = await RecommendService.requestRcmd(freshIdx + offset, want);
+        RecommendService.mergeFresh(picked, more, want);
+        if (more.length === 0) {
+          break;
+        }
+      } catch (err) {
+        console.warn(`${TAG} extra page ${freshIdx + offset} failed: ${String(err)}`);
+        break;
+      }
+      offset++;
+    }
+    // 推荐池见底：按看过的标签补搜索流
+    if (picked.length < want) {
+      const extra: Array<VideoCard> = await RecommendService.searchByTaste(want - picked.length);
+      RecommendService.mergeFresh(picked, extra, want);
+    }
+    let result: Array<VideoCard> = picked;
+    if (result.length === 0) {
+      // 全部看过 / 冷启动无候选：宁可给旧内容也不让首页空着
+      result = base;
+    }
+    const ranked: Array<VideoCard> = RecommendProfile.rank(result).slice(0, want);
+    RecommendProfile.markShown(ranked);
+    console.info(`${TAG} load idx=${freshIdx} want=${want} got=${ranked.length} ` +
+      `taste=${RecommendProfile.hasTaste()}`);
+    return ranked;
+  }
+
+  /** 取一页原始 rcmd 流（不做去重 / 排序，失败时抛出带说明的异常） */
+  private static async requestRcmd(freshIdx: number, pageSize: number): Promise<Array<VideoCard>> {
     const query: Record<string, string> = {};
     query['ps'] = `${pageSize > 0 ? pageSize : 12}`;
-    query['fresh_type'] = '4';
+    // V2.2.1 推荐流来源：0 = 手机端（过渡实现：同接口走 fresh_type=3、去 homepage_ver，
+    // 贴近移动端拉流口径以减少与 Web 端档的重复条目），1 = Web端（fresh_type=4 原状）。
+    // 真正的移动端 app 接口需要 appkey 签名通道，后续版本接入。
+    const mobileFeed: number = AppStorage.get<number>(AppPrefs.KEY_REC_FEED) ?? 0;
+    query['fresh_type'] = mobileFeed === 0 ? '3' : '4';
     query['feed_version'] = 'V8';
     query['platform'] = 'web';
-    query['homepage_ver'] = '1';
+    if (mobileFeed !== 0) {
+      query['homepage_ver'] = '1';
+    }
     query['fresh_idx'] = `${freshIdx}`;
     query['fresh_idx_1h'] = `${freshIdx}`;
     query['brush'] = freshIdx > 1 ? '1' : '0';
@@ -41,6 +96,61 @@ export class RecommendService {
     }
     console.info(`${TAG} loaded ${cards.length} items at fresh_idx=${freshIdx}`);
     return cards;
+  }
+
+  private static cardKey(card: VideoCard): string {
+    return card.bvid.length > 0 ? card.bvid : `aid:${card.aid}`;
+  }
+
+  private static hasCard(list: Array<VideoCard>, card: VideoCard): boolean {
+    const key: string = RecommendService.cardKey(card);
+    for (let i = 0; i < list.length; i++) {
+      if (RecommendService.cardKey(list[i]) === key) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 只把「没看过 且 本次还没收」的稿件并入 picked，直到够 want 条 */
+  private static mergeFresh(picked: Array<VideoCard>, incoming: Array<VideoCard>, want: number): void {
+    for (let i = 0; i < incoming.length && picked.length < want; i++) {
+      const card: VideoCard = incoming[i];
+      if (RecommendProfile.isSeen(card) || RecommendService.hasCard(picked, card)) {
+        continue;
+      }
+      picked.push(card);
+    }
+  }
+
+  /**
+   * 按观看历史里权重最高的几个标签调站内搜索，拿「宿新稿」补进推荐流。
+   * 取「最多播放」排序（click）以保证视频质量；页码随机避免每次补到同一批。
+   * 任何失败都静默返回空数组 —— 只是补流手段，不能把首页主流程带挂。
+   */
+  private static async searchByTaste(limit: number): Promise<Array<VideoCard>> {
+    const out: Array<VideoCard> = [];
+    const terms: Array<string> = RecommendProfile.topTags(3);
+    if (terms.length === 0) {
+      return out;
+    }
+    const page: number = Math.floor(Math.random() * 3) + 1;
+    for (let i = 0; i < terms.length && out.length < limit; i++) {
+      try {
+        const batch: SearchBatch = await SearchService.search(
+          SearchService.TYPE_VIDEO, terms[i], page, SearchService.ORDER_CLICK);
+        for (let k = 0; k < batch.videos.length && out.length < limit; k++) {
+          const card: VideoCard = batch.videos[k];
+          if (card.bvid.length > 0 && !RecommendProfile.isSeen(card) && !RecommendService.hasCard(out, card)) {
+            out.push(card);
+          }
+        }
+      } catch (err) {
+        console.warn(`${TAG} taste search ${terms[i]} failed: ${String(err)}`);
+      }
+    }
+    console.info(`${TAG} taste search terms=${terms.length} got=${out.length}`);
+    return out;
   }
 
   /**
@@ -177,12 +287,14 @@ export class RecommendService {
       pubTs: J.num(item, 'pubdate'),
       viewText: view > 0 ? `${shortCount(view)}播放` : '',
       danmuText: J.num(stat, 'danmaku') > 0 ? `${shortCount(J.num(stat, 'danmaku'))}弹幕` : '',
+      coinText: J.num(stat, 'coin') > 0 ? `${shortCount(J.num(stat, 'coin'))}投币` : '',
       likeText: J.num(stat, 'like') > 0 ? shortCount(J.num(stat, 'like')) : '',
       replyText: J.num(stat, 'reply') > 0 ? shortCount(J.num(stat, 'reply')) : '',
       cornerText: '',
       followed: false,
       vertical: width > 0 && height > width,
-      tname: J.str(item, 'tname')
+      tname: J.str(item, 'tname'),
+      tags: RecommendService.splitTags(item)
     };
     return card;
   }
@@ -207,11 +319,14 @@ export class RecommendService {
       pubTs: J.num(item, 'pubdate'),
       viewText: J.num(stat, 'view') > 0 ? `${shortCount(J.num(stat, 'view'))}播放` : '',
       danmuText: J.num(stat, 'danmaku') > 0 ? `${shortCount(J.num(stat, 'danmaku'))}弹幕` : '',
+      coinText: J.num(stat, 'coin') > 0 ? `${shortCount(J.num(stat, 'coin'))}投币` : '',
       likeText: J.num(stat, 'like') > 0 ? shortCount(J.num(stat, 'like')) : '',
       replyText: J.num(stat, 'reply') > 0 ? shortCount(J.num(stat, 'reply')) : '',
       cornerText: '',
       followed: false,
-      vertical: width > 0 && height > width
+      vertical: width > 0 && height > width,
+      tname: J.str(item, 'tname'),
+      tags: RecommendService.splitTags(item)
     };
     if (card.bvid.length === 0 || card.title.length === 0) {
       return null;
@@ -254,11 +369,14 @@ export class RecommendService {
       pubTs: J.num(item, 'pubdate'),
       viewText: J.num(stat, 'view') > 0 ? `${shortCount(J.num(stat, 'view'))}播放` : '',
       danmuText: J.num(stat, 'danmaku') > 0 ? `${shortCount(J.num(stat, 'danmaku'))}弹幕` : '',
+      coinText: J.num(stat, 'coin') > 0 ? `${shortCount(J.num(stat, 'coin'))}投币` : '',
       likeText: J.num(stat, 'like') > 0 ? shortCount(J.num(stat, 'like')) : '',
       replyText: J.num(stat, 'reply') > 0 ? shortCount(J.num(stat, 'reply')) : '',
       cornerText: '',
       followed: J.bool(item, 'is_followed'),
-      vertical: width > 0 && height > width
+      vertical: width > 0 && height > width,
+      tname: J.str(item, 'tname'),
+      tags: RecommendService.splitTags(item)
     };
     if (card.aid === 0 && card.bvid.length === 0) {
       return null;
@@ -271,5 +389,22 @@ export class RecommendService {
     const reasonText: string = J.str(reason, 'text');
     card.cornerText = reasonText.length > 0 ? reasonText : J.str(item, 'rcmd_reason');
     return card;
+  }
+
+  /** 接口里的 tag 是逗号分隔字符串（搜索接口才有），拆成数组；没有就返回空 */
+  private static splitTags(item: Record<string, Object>): Array<string> {
+    const result: Array<string> = [];
+    const raw: string = J.str(item, 'tag');
+    if (raw.length === 0) {
+      return result;
+    }
+    const parts: Array<string> = raw.split(',');
+    for (let i = 0; i < parts.length; i++) {
+      const name: string = parts[i].trim();
+      if (name.length > 0 && result.indexOf(name) < 0) {
+        result.push(name);
+      }
+    }
+    return result;
   }
 }

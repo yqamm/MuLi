@@ -18,21 +18,27 @@ import { MsgFeedPage } from './MsgFeedPage';
 import { MineRoutePage } from './MineRoutePage';
 import { LoginPage } from './LoginPage';
 import { WebLoginPage } from './WebLoginPage';
+import { WebLinkPage, WebLinkParam } from './WebLinkPage';
 import { ChangeLogPage } from './ChangeLogPage';
 import { LibraryPage } from './LibraryPage';
+import { FavFolderPage } from './FavFolderPage';
+import { FavSearchPage } from './FavSearchPage';
+import { RelationPageView } from './RelationPage';
 import { AboutPage } from './AboutPage';
 import { SettingsPage } from './SettingsPage';
 import {
-  SECTION_APPEARANCE, SECTION_PLAYER, SECTION_PLAYPAGE, SettingsDetailPage
+  SECTION_APPEARANCE, SECTION_PLAYER, SECTION_SECTIONS, SECTION_ACCESSIBILITY, SettingsDetailPage
 } from './SettingsDetailPage';
 import { UserRoutePage } from './UserRoutePage';
+import { UserSearchPage } from './UserSearchPage';
 import { VideoPage } from './VideoPage';
 import { AuthService } from '../services/AuthService';
 import { KEY_MSG_UNREAD, MessageService } from '../services/MessageService';
 import { MSG_KIND_REPLY, MsgOpenParam } from '../model/MsgModels';
 import { AppPrefs } from '../services/AppPrefs';
 import { ScrollSignal } from '../common/ScrollSignal';
-import { UserOpenParam, UserProfile, VideoOpenParam } from '../model/BiliModels';
+import { UserOpenParam, UserProfile, UserSearchParam, VideoOpenParam, FavFolderOpenParam,
+  RelationOpenParam } from '../model/BiliModels';
 import {
   HdsNavigation, HdsNavigationTitleMode, HdsTabs, HdsTabsController, ScrollEffectType, hdsMaterial
 } from '@kit.UIDesignKit';
@@ -82,6 +88,8 @@ struct Index {
   @State materialType: hdsMaterial.MaterialType = hdsMaterial.MaterialType.ADAPTIVE;
   @State statusBarH: number = 39;
   @State topInset: number = 95;
+  /** 整窗高度（vp）：长按浮层要盖到状态栏与屏幕最底，安全区内的 100% 不够（V2.1.7） */
+  @State winH: number = 800;
   @State scrollersBound: Array<Scroller> = [];
   @State chipMaterialOn: boolean = false;
   @State avatarFace: string = '';
@@ -114,6 +122,8 @@ struct Index {
   @State menuOn: boolean = false;
   /** 入场 / 收场时序的定时器（-1 表示空闲） */
   private menuTimer: number = -1;
+  /** 首页返回确认弹窗是否已弹出（防止连按返回重复弹） */
+  private exitDialogShowing: boolean = false;
   aboutToAppear(): void {
     CardMenuBus.bind((spec: CardMenuSpec | null, on: boolean) => {
       this.applyMenu(spec, on);
@@ -133,6 +143,8 @@ struct Index {
     }
     this.bpObserver = new BreakpointObserver(this.getUIContext().getMediaQuery(), (breakpoint: string) => {
       this.breakpoint = breakpoint;
+      // 折叠 / 旋转 / 分屏后状态栏高度与整窗高度都可能变，浮层要重新对齐
+      this.syncAvoidArea();
     });
     this.bpObserver.register();
     this.syncAvoidArea();
@@ -225,6 +237,57 @@ struct Index {
   }
 
   /**
+   * 首页返回手势拦截（V2.2.0）：只处理「路由栈已空、当前就在首页」的情况。
+   *
+   * @Entry 页面（Index）作为 Navigation 的宿主，二级页返回由 NavDestination 自身的
+   * onBackPressed 消费、NavPathStack 弹栈；只有栈空、回到首页再按返回时才会走到这里。
+   * 返回 true 就地消费返回手势，弹系统确认框；取消留在首页，确认 terminateSelf 退出。
+   */
+  onBackPress(): boolean {
+    if (this.pathStack.size() > 0) {
+      // 还有二级页在栈上：交给 NavDestination / NavPathStack 处理
+      return false;
+    }
+    this.showExitDialog();
+    return true;
+  }
+
+  /** 弹「确认退出」系统弹窗，确认后销毁应用 */
+  private showExitDialog(): void {
+    if (this.exitDialogShowing) {
+      return;
+    }
+    this.exitDialogShowing = true;
+    const ctx = this.getUIContext();
+    ctx.showAlertDialog({
+      title: '退出沐哩',
+      message: '确定要退出应用吗？',
+      autoCancel: true,
+      alignment: DialogAlignment.Center,
+      primaryButton: {
+        value: '取消',
+        action: () => {
+          this.exitDialogShowing = false;
+        }
+      },
+      secondaryButton: {
+        value: '退出',
+        fontColor: $r('app.color.danger'),
+        action: () => {
+          this.exitDialogShowing = false;
+          const host = ctx.getHostContext() as common.UIAbilityContext;
+          host.terminateSelf().catch(() => {
+            // 退出失败时兜底：再次走系统回收
+          });
+        }
+      },
+      onWillDismiss: () => {
+        this.exitDialogShowing = false;
+      }
+    });
+  }
+
+  /**
    * 菜单渲染状态的唯一入口：挂载 → 下一帧量高度 → 拉起入场。
    *
    * 入场 / 收场的补间不靠 animateTo，而是 VideoActionMenu 根节点上的 `.animation({ duration: 140 })`：
@@ -302,6 +365,7 @@ struct Index {
       const sb: number = Math.round(this.getUIContext().px2vp(area.topRect.height));
       this.statusBarH = sb;
       this.topInset = sb + 56;
+      this.winH = Math.round(this.getUIContext().px2vp(win.getWindowProperties().windowRect.height));
     }).catch(() => {
       // 取不到避让区时保留默认值，标题栏为固定高度
     });
@@ -358,6 +422,19 @@ struct Index {
     return new VideoOpenParam('', 0, 0);
   }
 
+  /** 通用网页二级页参数：WebLinkParam 直传，字符串当 url，其余给空参数 */
+  private webLinkParamOf(param: Object): WebLinkParam {
+    if (param instanceof WebLinkParam) {
+      return param as WebLinkParam;
+    }
+    if (typeof param === 'string') {
+      const p: WebLinkParam = new WebLinkParam();
+      p.url = param as string;
+      return p;
+    }
+    return new WebLinkParam();
+  }
+
   /** 我的收藏 / 观看历史 / 稍后再看：参数是 kind 字符串，兜底给收藏 */
   private libraryKindOf(param: Object): string {
     if (param === 'history') {
@@ -367,6 +444,42 @@ struct Index {
       return 'toview';
     }
     return 'fav';
+  }
+
+  /** 收藏夹二级页参数兜底 */
+  private favFolderIdOf(param: Object): number {
+    if (param instanceof FavFolderOpenParam) {
+      return (param as FavFolderOpenParam).id;
+    }
+    if (typeof param === 'number') {
+      return param as number;
+    }
+    return 0;
+  }
+
+  private favFolderTitleOf(param: Object): string {
+    if (param instanceof FavFolderOpenParam) {
+      return (param as FavFolderOpenParam).title;
+    }
+    return '';
+  }
+
+  private favFolderCountOf(param: Object): number {
+    if (param instanceof FavFolderOpenParam) {
+      return (param as FavFolderOpenParam).count;
+    }
+    return 0;
+  }
+
+  /** 关注页参数：'fans' = 粉丝，其余当关注 */
+  private relationKindOf(param: Object): string {
+    if (param instanceof RelationOpenParam) {
+      return (param as RelationOpenParam).kind;
+    }
+    if (param === 'fans') {
+      return 'fans';
+    }
+    return 'following';
   }
 
   /** 路由参数 → 消息种类：MsgOpenParam 直传，或字符串兜底 */
@@ -589,7 +702,30 @@ struct Index {
     } else if (name === 'changelog') {
       ChangeLogPage({ pathStack: this.pathStack })
     } else if (name === 'library') {
-      LibraryPage({ pathStack: this.pathStack, kind: this.libraryKindOf(param) })
+      LibraryPage({ pathStack: this.pathStack, kind: this.libraryKindOf(param), statusBarH: this.statusBarH })
+    } else if (name === 'favFolder') {
+      FavFolderPage({
+        pathStack: this.pathStack,
+        folderId: this.favFolderIdOf(param),
+        folderTitle: this.favFolderTitleOf(param),
+        folderCount: this.favFolderCountOf(param),
+        statusBarH: this.statusBarH
+      })
+    } else if (name === 'favSearch') {
+      FavSearchPage({
+        pathStack: this.pathStack,
+        folderId: this.favFolderIdOf(param),
+        folderTitle: this.favFolderTitleOf(param),
+        folderCount: this.favFolderCountOf(param),
+        statusBarH: this.statusBarH
+      })
+    } else if (name === 'relation') {
+      RelationPageView({
+        pathStack: this.pathStack,
+        mid: this.midOf(param),
+        kind: this.relationKindOf(param),
+        statusBarH: this.statusBarH
+      })
     } else if (name === 'about') {
       AboutPage({ pathStack: this.pathStack })
     } else if (name === 'video') {
@@ -600,11 +736,26 @@ struct Index {
       SettingsDetailPage({ pathStack: this.pathStack, section: SECTION_APPEARANCE })
     } else if (name === 'settings_player') {
       SettingsDetailPage({ pathStack: this.pathStack, section: SECTION_PLAYER })
-    } else if (name === 'settings_playpage') {
-      SettingsDetailPage({ pathStack: this.pathStack, section: SECTION_PLAYPAGE })
+    } else if (name === 'settings_sections') {
+      SettingsDetailPage({ pathStack: this.pathStack, section: SECTION_SECTIONS })
+    } else if (name === 'settings_accessibility') {
+      SettingsDetailPage({ pathStack: this.pathStack, section: SECTION_ACCESSIBILITY })
     } else if (name === 'user') {
       UserRoutePage({
         pathStack: this.pathStack, mid: this.midOf(param), topInset: this.topInset, statusBarH: this.statusBarH
+      })
+    } else if (name === 'userSearch') {
+      UserSearchPage({
+        pathStack: this.pathStack,
+        mid: this.midOf(param),
+        userName: this.userSearchNameOf(param),
+        statusBarH: this.statusBarH
+      })
+    } else if (name === 'webLink') {
+      WebLinkPage({
+        pathStack: this.pathStack,
+        param: this.webLinkParamOf(param),
+        statusBarH: this.statusBarH
       })
     }
   }
@@ -622,6 +773,9 @@ struct Index {
     if (param instanceof UserOpenParam) {
       return param.mid;
     }
+    if (param instanceof UserSearchParam) {
+      return param.mid;
+    }
     if (typeof param === 'number') {
       return param as number;
     }
@@ -630,6 +784,14 @@ struct Index {
       return Number.isFinite(value) ? value : 0;
     }
     return 0;
+  }
+
+  /** 路由参数 → UP 主昵称（二级搜索页提示文案用） */
+  private userSearchNameOf(param: Object): string {
+    if (param instanceof UserSearchParam) {
+      return param.name;
+    }
+    return '';
   }
 
   build() {
@@ -732,18 +894,26 @@ struct Index {
   @Builder
   menuLayer() {
     if (this.menuSpec !== null) {
-      VideoActionMenu({
-        title: this.menuSpec.title,
-        subtitle: this.menuSpec.subtitle,
-        cover: this.menuSpec.cover,
-        topOffset: this.menuSpec.top,
-        menuOn: this.menuOn,
-        actions: this.menuSpec.actions,
-        rows: this.menuSpec.rows,
-        onDismiss: () => {
-          CardMenuBus.dismiss();
-        }
-      })
+      // 根 Stack 的布局盒是「状态栏下沿 → 底部避让区上沿」；expandSafeArea 只放大背景绘制区，
+      // height('100%') 的子树（遮罩 / 模糊节点）仍按安全区排，上下两条因此一直是窗口底色。
+      // 这里把这一层的布局盒显式撑成整窗，再上移 statusBarH 对齐窗口原点（topOffset 本就是窗口坐标）。
+      Stack() {
+        VideoActionMenu({
+          title: this.menuSpec.title,
+          subtitle: this.menuSpec.subtitle,
+          cover: this.menuSpec.cover,
+          topOffset: this.menuSpec.top,
+          menuOn: this.menuOn,
+          actions: this.menuSpec.actions,
+          rows: this.menuSpec.rows,
+          onDismiss: () => {
+            CardMenuBus.dismiss();
+          }
+        })
+      }
+      .width('100%')
+      .height(this.winH)
+      .offset({ y: -this.statusBarH })
     }
   }
 

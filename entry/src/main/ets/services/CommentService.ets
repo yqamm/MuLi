@@ -11,6 +11,15 @@ export class CommentEmote {
   url: string = '';
 }
 
+/** 评论正文里附带的图片（V2.1.7：只展示别人评论里的图，自己不接图片发送） */
+export class CommentPicture {
+  /** 图片地址（https） */
+  url: string = '';
+  /** 原图宽高：渲染时按比例占位，避免加载完成后列表跳动 */
+  width: number = 0;
+  height: number = 0;
+}
+
 /** 一条视频评论（扁平化：接口原始结构层次太深，组件层只看这些字段） */
 export class VideoComment {
   rpid: string = '';
@@ -35,6 +44,10 @@ export class VideoComment {
   preview: Array<VideoComment> = [];
   /** 正文里出现的表情（`[doge]` → 图片地址），渲染时内联成图片 */
   emotes: Array<CommentEmote> = [];
+  /** 评论附图（content.pictures），最多 9 张 */
+  pictures: Array<CommentPicture> = [];
+  /** 是否是 UP 主置顶的那条评论（置顶不随排序变化，始终排在最前） */
+  isUpTop: boolean = false;
 
   /** 展示用：发布时间文案 */
   timeText(): string {
@@ -45,6 +58,13 @@ export class VideoComment {
 /** 一页评论 */
 export class CommentFeed {
   items: Array<VideoComment> = [];
+  /**
+   * 置顶评论（UP 主置顶）。
+   *
+   * 接口在 data.top_replies / data.upper.top / data.top 三处之一下发，
+   * 这里统一解析成同一份数组，页面把它固定排在列表最前，不随「热度 / 时间」排序改变。
+   */
+  pinned: Array<VideoComment> = [];
   /** 评论总数（接口的 all_count） */
   total: number = 0;
   /** 下一页游标：请求时原样传回 next 参数 */
@@ -119,8 +139,56 @@ export class CommentService {
       }
     }
     feed.items = items;
-    console.info(`${TAG} aid=${aid} mode=${mode} got=${items.length} total=${feed.total} end=${feed.isEnd}`);
+    feed.pinned = CommentService.parsePinned(data);
+    console.info(`${TAG} aid=${aid} mode=${mode} got=${items.length} top=${feed.pinned.length} total=${feed.total} end=${feed.isEnd}`);
     return feed;
+  }
+
+  /**
+   * 解析 UP 主置顶评论。
+   *
+   * 服务端在不同版本里分别放在 data.top_replies[]（可能多条）、data.upper.top、
+   * data.top 三处；这里全部容错读取并按 rpid 去重 —— 拿不到就是空数组，
+   * 页面照常按普通列表展示，不会因为字段缺失而报错。
+   */
+  private static parsePinned(data: Record<string, Object>): Array<VideoComment> {
+    const out: Array<VideoComment> = [];
+    const seen: Map<string, boolean> = new Map<string, boolean>();
+    const tops: Array<Object> = J.arr(data, 'top_replies');
+    for (let i = 0; i < tops.length; i++) {
+      CommentService.pushPinned(out, seen, tops[i]);
+    }
+    const upper: Record<string, Object> = J.obj(data, 'upper');
+    if (Object.keys(upper).length > 0) {
+      CommentService.pushPinned(out, seen, upper['top']);
+    }
+    if (data['top'] !== undefined && data['top'] !== null) {
+      CommentService.pushPinned(out, seen, data['top']);
+    }
+    if (out.length > 0) {
+      console.info(`${TAG} pinned count=${out.length} first=${out[0].rpid}`);
+    }
+    return out;
+  }
+
+  private static pushPinned(out: Array<VideoComment>, seen: Map<string, boolean>, raw: Object | undefined): void {
+    if (raw === undefined || raw === null) {
+      return;
+    }
+    if (typeof raw !== 'object') {
+      return;
+    }
+    const item: VideoComment = CommentService.toComment(raw as Record<string, Object>);
+    // 已删除 / 被夹的置顶服务端仍会给壳，正文和昵称都空，直接跳过
+    if (item.rpid.length === 0 || item.message.trim().length === 0 || item.name.length === 0) {
+      return;
+    }
+    if (seen.has(item.rpid)) {
+      return;
+    }
+    seen.set(item.rpid, true);
+    item.isUpTop = true;
+    out.push(item);
   }
 
   /** 楼中楼：root 是顶层评论的 rpid，page 从 1 开始 */
@@ -318,6 +386,33 @@ export class CommentService {
     item.rcount = J.num(raw, 'rcount');
     item.liked = J.num(raw, 'action') === 1;
     item.fromUp = false;
+    item.isUpTop = J.num(J.obj(raw, 'reply_control'), 'is_up_top') === 1;
+    // 评论附图（V2.1.7）：content.pictures 里是 { img_src, img_width, img_height }；
+    // 地址可能是协议相对 //i0.hdslb.com/...，统一补成 https。
+    const pictures: Array<Object> = J.arr(content, 'pictures');
+    if (pictures.length > 0) {
+      const outPics: Array<CommentPicture> = [];
+      for (let i = 0; i < pictures.length && outPics.length < 9; i++) {
+        const pic: Record<string, Object> = pictures[i] as Record<string, Object>;
+        let url: string = J.str(pic, 'img_src');
+        if (url.length === 0) {
+          url = J.str(pic, 'img_url');
+        }
+        url = url.replace(/^http:/, 'https:');
+        if (url.startsWith('//')) {
+          url = `https:${url}`;
+        }
+        if (url.length === 0) {
+          continue;
+        }
+        const itemPic: CommentPicture = new CommentPicture();
+        itemPic.url = url;
+        itemPic.width = J.num(pic, 'img_width');
+        itemPic.height = J.num(pic, 'img_height');
+        outPics.push(itemPic);
+      }
+      item.pictures = outPics;
+    }
     // parent：新接口给 rpid 数字，老结构可能给对象，两种都兼容
     const parentRaw: Object | undefined = raw['parent'];
     if (parentRaw !== undefined && parentRaw !== null) {
@@ -395,7 +490,8 @@ export class CommentService {
    * 发评论 / 回复。
    * root 为空 = 发顶层评论；root 有值 + parent 有值 = 回复楼中楼里的某一条。
    */
-  static async post(aid: number, message: string, rootRpid: string, parentRpid: string): Promise<void> {
+  static async post(aid: number, message: string, rootRpid: string, parentRpid: string,
+    pictures: Array<CommentPicture> = []): Promise<void> {
     const text: string = message.trim();
     if (text.length === 0) {
       throw new Error('内容不能为空');
@@ -419,6 +515,26 @@ export class CommentService {
       // 只给 root 不带 parent 时，服务端会把这条当成顶层评论，于是「回复楼主」会跳到楼外去。
       form['parent'] = parentRpid.length > 0 ? parentRpid : rootRpid;
     }
+    // 评论配图（V2.1.8）：reply/add 的 pictures 必须是 **JSON 字符串**，
+    // 传成数组不会报错，但图片会被服务端悄悄丢掉。
+    if (pictures.length > 0) {
+      const parts: Array<string> = [];
+      for (let i = 0; i < pictures.length && i < 9; i++) {
+        const pic: CommentPicture = pictures[i];
+        if (pic.url.length === 0) {
+          continue;
+        }
+        parts.push(`{"img_src":"${CommentService.escapeJson(pic.url)}",` +
+          `"img_width":${Math.max(0, pic.width)},"img_height":${Math.max(0, pic.height)},"img_size":0}`);
+      }
+      if (parts.length > 0) {
+        form['pictures'] = `[${parts.join(',')}]`;
+      }
+    }
+    // 网页端同源字段：部分账号下不带这些字段的带图评论会被设成「仅自己可见」
+    form['gaia_source'] = 'main_web';
+    form['statistics'] = '{"appId":100,"platform":5}';
+    form['sync_to_dynamic'] = '0';
     const body: Record<string, Object> = await BiliHttp.postForm(
       BiliHttp.API_HOST, '/x/v2/reply/add', form, `https://www.bilibili.com/video/av${aid}/`);
     const code: number = J.num(body, 'code');
@@ -427,6 +543,41 @@ export class CommentService {
       throw new Error(msg.length > 0 ? msg : `发布失败（${code}）`);
     }
     console.info(`${TAG} posted aid=${aid} root=${rootRpid} parent=${parentRpid} len=${text.length}`);
+  }
+
+  /**
+   * 点赞 / 取消点赞一条评论（顶层评论和楼中楼回复通用）。
+   *
+   * `/x/v2/reply/action` 只认 rpid，不区分层级，所以之前「多级评论不能点赞」
+   * 纯粹是界面没挂点击事件，接口本身没有限制。
+   */
+  static async like(aid: number, rpid: string, liked: boolean): Promise<void> {
+    if (aid <= 0 || rpid.length === 0) {
+      throw new Error('评论信息不完整');
+    }
+    const csrf: string = BiliCookie.csrf();
+    if (!BiliCookie.isLogin() || csrf.length === 0) {
+      throw new Error('请先登录后再点赞');
+    }
+    const form: Record<string, string> = {};
+    form['oid'] = `${aid}`;
+    form['type'] = '1';
+    form['rpid'] = rpid;
+    form['action'] = liked ? '1' : '0';
+    form['csrf'] = csrf;
+    const body: Record<string, Object> = await BiliHttp.postForm(
+      BiliHttp.API_HOST, '/x/v2/reply/action', form, `https://www.bilibili.com/video/av${aid}/`);
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      const msg: string = J.str(body, 'message');
+      throw new Error(msg.length > 0 ? msg : `点赞失败（${code}）`);
+    }
+    console.info(`${TAG} like rpid=${rpid} liked=${liked}`);
+  }
+
+  /** JSON 字符串转义：图片地址里通常没有引号，但别在拼 JSON 时把整段拼坏 */
+  private static escapeJson(text: string): string {
+    return text.split('\\').join('\\\\').split('"').join('\\"');
   }
 
   /**

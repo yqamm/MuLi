@@ -5,6 +5,7 @@ import { HOT_CAROUSEL_COUNT, HOT_CATEGORIES, HotCategory, HotService } from '../
 import { StateView } from '../components/StateView';
 import { ScrollSignal } from '../common/ScrollSignal';
 import { durationText, shortCount } from '../common/Format';
+import { VideoStats } from '../components/VideoStats';
 
 /** 轮播区高度：手机端固定，平板稍高一点 */
 const CAROUSEL_HEIGHT_SM: number = 196;
@@ -180,13 +181,15 @@ export struct HotPage {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .constraintSize({ maxWidth: '34%' })
-          Text('·')
-            .fontSize(11)
-            .fontColor('#B3FFFFFF')
-          Text(card.viewText)
-            .fontSize(11)
-            .fontColor('#E6FFFFFF')
-            .maxLines(1)
+          VideoStats({
+            play: card.viewText,
+            danmu: card.danmuText,
+            coin: card.coinText ?? '',
+            iconSize: 11,
+            textSize: 11,
+            tint: '#E6FFFFFF',
+            gap: 6
+          })
         }
         .width('100%')
         .justifyContent(FlexAlign.End)
@@ -355,18 +358,20 @@ export struct HotPage {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .constraintSize({ maxWidth: '46%' })
-          Text(card.viewText)
-            .fontSize(11)
-            .fontColor($r('app.color.text_tertiary'))
-            .maxLines(1)
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
 
         Row({ space: 8 }) {
-          Text(card.danmuText)
-            .fontSize(11)
-            .fontColor($r('app.color.text_tertiary'))
+          VideoStats({
+            play: card.viewText,
+            danmu: card.danmuText,
+            coin: card.coinText ?? '',
+            iconSize: 11,
+            textSize: 11,
+            tint: $r('app.color.text_tertiary'),
+            gap: 8
+          })
           if (card.likeText.length > 0) {
             Text(`${card.likeText}点赞`)
               .fontSize(11)

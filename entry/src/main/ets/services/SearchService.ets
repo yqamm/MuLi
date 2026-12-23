@@ -252,9 +252,27 @@ export class SearchService {
       replyText: shortCount(J.num(item, 'review')),
       cornerText: '',
       followed: false,
-      vertical: false
+      vertical: false,
+      tname: J.str(item, 'tname'),
+      tags: SearchService.splitTag(J.str(item, 'tag'))
     };
     return card;
+  }
+
+  /** 搜索接口的 tag 字段是逗号分隔的标签串（V2.2.2 推荐偏好打分用） */
+  private static splitTag(raw: string): Array<string> {
+    const result: Array<string> = [];
+    if (raw.length === 0) {
+      return result;
+    }
+    const parts: Array<string> = raw.split(',');
+    for (let i = 0; i < parts.length; i++) {
+      const name: string = parts[i].trim();
+      if (name.length > 0 && result.indexOf(name) < 0) {
+        result.push(name);
+      }
+    }
+    return result;
   }
 
   private static toUser(raw: Record<string, Object>): SearchUser {

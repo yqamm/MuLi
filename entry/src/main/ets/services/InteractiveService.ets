@@ -95,4 +95,38 @@ export class InteractiveService {
     }
     console.info(`${TAG} setLike aid=${aid} like=${like}`);
   }
+
+  /**
+   * 投币（V2.2.1，参考 PiliNara VideoHttp.coinVideo）。
+   *
+   * web 端接口 `/x/web-interface/coin/add`：multiply 是枚数（1 或 2），
+   * select_like=1 表示「投币同时点赞」，avtype 固定 1（视频）。
+   * 失败抛错（余额不足 / 已达上限等）给页面 toast。
+   */
+  static async addCoin(aid: number, multiply: number, withLike: boolean, upMid: number): Promise<void> {
+    if (aid <= 0) {
+      throw new Error('视频信息还没就绪');
+    }
+    const csrf: string = BiliCookie.csrf();
+    if (!BiliCookie.isLogin() || csrf.length === 0) {
+      throw new Error('请先登录后再投币');
+    }
+    const form: Record<string, string> = {};
+    form['aid'] = `${aid}`;
+    form['multiply'] = `${multiply}`;
+    form['select_like'] = withLike ? '1' : '0';
+    form['avtype'] = '1';
+    if (upMid > 0) {
+      form['upid'] = `${upMid}`;
+    }
+    form['csrf'] = csrf;
+    const body: Record<string, Object> = await BiliHttp.postForm(
+      BiliHttp.API_HOST, '/x/web-interface/coin/add', form, `https://www.bilibili.com/video/av${aid}/`);
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      const message: string = J.str(body, 'message');
+      throw new Error(message.length > 0 ? message : `投币失败（${code}）`);
+    }
+    console.info(`${TAG} addCoin aid=${aid} multiply=${multiply} like=${withLike}`);
+  }
 }

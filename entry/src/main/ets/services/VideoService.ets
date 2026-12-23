@@ -1,5 +1,5 @@
 import { BiliHttp, J } from './BiliHttp';
-import { AuthorStat, VideoDetail } from '../model/BiliModels';
+import { AuthorStat, SeasonEpisode, VideoDetail, VideoSeason } from '../model/BiliModels';
 import { shortCount, pubTimeText } from '../common/Format';
 
 const TAG = 'MuLiVideo';
@@ -88,12 +88,91 @@ export class VideoService {
     item.authorName = J.str(owner, 'name');
     item.authorFace = J.str(owner, 'face').replace(/^http:/, 'https:');
     item.authorMid = J.num(owner, 'mid');
+    item.tname = J.str(data, 'tname');
     // 多 P 视频：cid 可能是 cid 列表，取第一 P
     const pages: Array<Object> = J.arr(data, 'pages');
     if (item.cid === 0 && pages.length > 0) {
       item.cid = J.num(pages[0] as Record<string, Object>, 'cid');
     }
+    item.season = VideoService.parseSeason(data);
     return item;
+  }
+
+  /**
+   * 解析合集（V2.1.6）。
+   *
+   * view 接口只在稿件属于某个合集 / 系列时才给 `ugc_season`：里面可能分多节
+   * （`sections`），这里把各节的 episodes 按顺序摊平成一列，播放页只按「第几集」展示。
+   * 任何一环缺字段都返回 null —— 合集是锦上添花，缺了不该影响正常播放。
+   */
+  private static parseSeason(data: Record<string, Object>): VideoSeason | null {
+    const ugc: Record<string, Object> = J.obj(data, 'ugc_season');
+    if (Object.keys(ugc).length === 0) {
+      return null;
+    }
+    const season: VideoSeason = new VideoSeason();
+    season.id = J.num(ugc, 'id');
+    season.title = J.str(ugc, 'title');
+    const sections: Array<Object> = J.arr(ugc, 'sections');
+    for (let i = 0; i < sections.length; i++) {
+      const episodes: Array<Object> = J.arr(sections[i] as Record<string, Object>, 'episodes');
+      for (let k = 0; k < episodes.length; k++) {
+        const raw: Record<string, Object> = episodes[k] as Record<string, Object>;
+        const arc: Record<string, Object> = J.obj(raw, 'arc');
+        const ep: SeasonEpisode = new SeasonEpisode();
+        ep.bvid = J.str(raw, 'bvid');
+        ep.aid = J.num(raw, 'aid');
+        ep.cid = J.num(raw, 'cid');
+        // 合集里给的是短标题，arc.title 是完整标题：优先短标题，短标题空时才退完整标题
+        const short: string = J.str(raw, 'title');
+        ep.title = short.length > 0 ? short : J.str(arc, 'title');
+        ep.cover = J.str(arc, 'pic').replace(/^http:/, 'https:');
+        ep.duration = J.num(arc, 'duration');
+        const stat: Record<string, Object> = J.obj(arc, 'stat');
+        ep.viewText = shortCount(J.num(stat, 'view'));
+        if (ep.bvid.length > 0) {
+          season.episodes.push(ep);
+        }
+      }
+    }
+    if (season.episodes.length === 0) {
+      return null;
+    }
+    const total: number = J.num(ugc, 'ep_count');
+    season.total = total > 0 ? total : season.episodes.length;
+    return season;
+  }
+
+  /**
+   * 稿件标签（V2.1.6）：横屏简介区要显示 tag。
+   *
+   * view 接口已经不返回标签，得单独打 `/x/tag/archive/tags`。拉不到就返回空数组，
+   * 播放页据此不渲染标签行 —— 标签是装饰，失败不该弹任何错误。
+   */
+  static async tags(bvid: string): Promise<Array<string>> {
+    const result: Array<string> = [];
+    if (bvid.length === 0) {
+      return result;
+    }
+    try {
+      const query: Record<string, string> = {};
+      query['bvid'] = bvid;
+      const body: Record<string, Object> = await BiliHttp.getJson(
+        BiliHttp.API_HOST, '/x/tag/archive/tags', query, 'https://www.bilibili.com/');
+      if (J.num(body, 'code') !== 0) {
+        return result;
+      }
+      const list: Array<Object> = J.arr(body, 'data');
+      for (let i = 0; i < list.length; i++) {
+        const name: string = J.str(list[i] as Record<string, Object>, 'tag_name');
+        if (name.length > 0 && result.indexOf(name) < 0) {
+          result.push(name);
+        }
+      }
+    } catch (err) {
+      console.warn(`${TAG} tags failed: ${String(err)}`);
+    }
+    return result;
   }
 
   /**

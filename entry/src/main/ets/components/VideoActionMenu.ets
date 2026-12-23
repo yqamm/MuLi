@@ -111,9 +111,9 @@ export struct VideoActionMenu {
     .width('100%')
     .height('100%')
     .alignContent(Alignment.Top)
-    // 整屏磨砂要真铺到状态栏与屏幕最底：父级虽然 expandSafeArea 了，子组件默认仍避让安全区，
-    // 不加这条的话上下两条就是系统底色，看着像「模糊只盖了中间一段」。
-    // 展开后本 Stack 原点就是窗口 (0,0)，父级传进来的 topOffset 本来就是窗口坐标，仍然对得上。
+    // 整屏磨砂要真铺到状态栏与屏幕最底：父级（Index.menuLayer）已把这一层的布局盒撑成整窗，
+    // 这里的 100% 才是整窗高度，磨砂与遮罩才能盖住上下两条；expandSafeArea 只放大背景绘制区，
+    // 单靠它时 height('100%') 的子树仍按安全区排，上下会露出窗口底色（V2.1.7）。
     .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
     // 整屏磨砂：标题栏与底部导航一起盖住（V2.1.6 回退 V2.1.5 的「让位」方案）
     .backgroundBlurStyle(BlurStyle.BACKGROUND_THICK)

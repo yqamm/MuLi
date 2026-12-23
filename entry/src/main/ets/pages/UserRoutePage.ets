@@ -2,6 +2,8 @@ import { HdsNavDestination, hdsMaterial } from '@kit.UIDesignKit';
 import { MaterialScope } from '../common/Materials';
 import { TITLE_BAR_HEIGHT } from '../common/DesignSpec';
 import { UserPage } from './UserPage';
+import { pushParamPage } from '../common/AppNav';
+import { UserSearchParam } from '../model/BiliModels';
 import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
@@ -59,16 +61,12 @@ export struct UserRoutePage {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
   }
 
-  /** 搜索该 UP 主的视频：带昵称进搜索页，搜索页首屏直接出结果 */
+  /** 搜索该 UP 主的视频：进二级搜索页，作用域限定在当前 UP 主（V2.1.7） */
   private searchThisUser(): void {
-    if (this.pathStack === undefined) {
+    if (this.pathStack === undefined || this.mid <= 0) {
       return;
     }
-    if (this.userName.length === 0) {
-      this.toast('昵称还没加载好，稍后再试');
-      return;
-    }
-    this.pathStack.pushPathByName('search', this.userName);
+    pushParamPage(this.pathStack, 'userSearch', new UserSearchParam(this.mid, this.userName));
   }
 
   /** 分享 UP 主主页 */
@@ -255,7 +253,8 @@ export struct UserRoutePage {
       .height('100%')
     }
     .hideTitleBar(true)
-    .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP])
+    // 上下都铺到屏幕边缘：只让顶部的话，手势条那一条会露出窗口底色，像被一条白边盖住（V2.1.7）
+    .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
     .bindToScrollable([this.scroller])
     .backgroundColor($r('app.color.bg_page'))
     .translate({ x: this.slideX })

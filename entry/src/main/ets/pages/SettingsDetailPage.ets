@@ -3,7 +3,6 @@ import { LengthMetrics } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { MaterialScope } from '../common/Materials';
 import { CARD_RADIUS, PAGE_PADDING } from '../common/DesignSpec';
-import { AppVersion } from '../common/AppVersion';
 import { Channel, ChannelRegistry } from '../model/ChannelRegistry';
 import { AppPrefs } from '../services/AppPrefs';
 import { PlayerPrefs } from '../services/PlayerPrefs';
@@ -14,10 +13,39 @@ const PARTITION_COLUMNS: number = 4;
 const PARTITION_CELL_HEIGHT: number = 44;
 const PARTITION_GAP: number = 8;
 
-/** 二级页分区标识：与路由名一一对应（settings_appearance / settings_player / settings_playpage） */
+/** 二级页分区标识：与路由名一一对应（settings_appearance / settings_player / settings_sections / settings_accessibility） */
 export const SECTION_APPEARANCE: string = 'appearance';
 export const SECTION_PLAYER: string = 'player';
-export const SECTION_PLAYPAGE: string = 'playpage';
+/** 版块设置（V2.2.1）：推荐版块 + 动态版块 + 播放页 List 分区合并到一页 */
+export const SECTION_SECTIONS: string = 'sections';
+/** 辅助功能分区（V2.2.1）：空降助手、视频推荐流来源 */
+export const SECTION_ACCESSIBILITY: string = 'accessibility';
+
+/** 空降助手可选类别（V2.2.1）：key 对齐 SponsorCategory，label 为中文展示名 */
+export class SponsorCategoryOption {
+  key: string = '';
+  label: string = '';
+  desc: string = '';
+
+  constructor(key: string, label: string, desc: string) {
+    this.key = key;
+    this.label = label;
+    this.desc = desc;
+  }
+}
+
+const SPONSOR_CATEGORIES: Array<SponsorCategoryOption> = [
+  new SponsorCategoryOption('sponsor', '赞助广告', 'UP 主恰饭推广片段'),
+  new SponsorCategoryOption('selfpromo', '自我推广', 'UP 主推销自己的周边 / 频道 / 会员'),
+  new SponsorCategoryOption('exclusive_access', '三方推广', '付费会员制 / 仅粉丝可见内容'),
+  new SponsorCategoryOption('interaction', '互动求三连', '求点赞投币关注等互动片段'),
+  new SponsorCategoryOption('poi_highlight', '精彩看点', '视频最值得看的片段（跳到该处）'),
+  new SponsorCategoryOption('intro', '开场', '与正片无关的开场动画 / 片头'),
+  new SponsorCategoryOption('outro', '结尾', '片尾致谢 / 制作名单'),
+  new SponsorCategoryOption('preview', '回顾 / 预告', '前情回顾或下集预告片段'),
+  new SponsorCategoryOption('filler', '填充', '不影响理解的闲聊 / 无关片段'),
+  new SponsorCategoryOption('music_offtopic', '音乐无关', '非正曲的音乐片段'),
+];
 
 /**
  * 设置二级细则页（V2.0.5）。
@@ -62,8 +90,26 @@ export struct SettingsDetailPage {
   @StorageLink(AppPrefs.KEY_PIP_AUTO_ENTER) pipAutoEnter: boolean = false;
   @StorageLink(AppPrefs.KEY_PIP_KEEP_PLAYING) pipKeepPlaying: boolean = true;
   @StorageLink(AppPrefs.KEY_PIP_DANMAKU) pipDanmaku: boolean = false;
+  /** 空降助手总开关（V2.2.1，默认关） */
+  @StorageLink(AppPrefs.KEY_SB_ENABLED) sbEnabled: boolean = false;
+  /** 视频自动播放（V2.2.3）：与播放页设置面板、竖屏模式设置面板共用同一开关 */
+  @StorageLink(AppPrefs.KEY_AUTO_PLAY) autoPlay: boolean = false;
+  /** 空降助手配置展开态（V2.2.1）：点「去配置」展开分类开关卡 */
+  @State sbConfigOpen: boolean = false;
+  /** 空降助手启用分类（V2.2.1）：逗号分隔串，镜像 PlayerPrefs.sbCategories */
+  @State sbCategories: string = 'sponsor,selfpromo,interaction';
+  /** 视频推荐流来源（V2.2.1）：0 = 手机端，1 = Web端 */
+  @StorageLink(AppPrefs.KEY_REC_FEED) recFeed: number = 0;
+  /** 移动网络下允许自动播放（V2.2.3 二次补充）：默认关闭 */
+  @StorageLink(AppPrefs.KEY_MOBILE_AUTO_PLAY) mobileAutoPlay: boolean = false;
+  /** 快捷操作三项（V2.1.6）：长按菜单 / 简介自动展开 / 简介可复制 */
+  @StorageLink(AppPrefs.KEY_QUICK_MENU) quickMenu: boolean = true;
+  @StorageLink(AppPrefs.KEY_BRIEF_AUTO_EXPAND) briefAutoExpand: boolean = false;
+  @StorageLink(AppPrefs.KEY_BRIEF_COPY) briefCopy: boolean = true;
   /** 播放器偏好（与播放页共用同一个 preferences store，两边改一处即同步） */
   @State quality: number = 0;
+  /** 全屏模式锁定图标位置（V2.2.3 补充）：0 左侧 / 1 右侧 */
+  @State lockPos: number = 0;
   @State filterRecommend: string = '';
   @State filterDanmaku: string = '';
   /** 过滤词编辑浮层：recommend / danmaku */
@@ -80,8 +126,10 @@ export struct SettingsDetailPage {
     PlayerPrefs.load(this.context()).then((prefs: PlayerPrefs) => {
       this.prefs = prefs;
       this.quality = prefs.quality;
+      this.lockPos = prefs.lockPos;
       this.filterRecommend = prefs.filterRecommend;
       this.filterDanmaku = prefs.filterDanmaku;
+      this.sbCategories = prefs.sbCategories;
     }).catch(() => {
       // 读取失败按默认档位渲染
     });
@@ -90,6 +138,56 @@ export struct SettingsDetailPage {
   /** 写播放器偏好：与播放页设置面板同一套字段与磁盘 key */
   private savePlayer(key: string, value: number | string): void {
     this.prefs.save(this.context(), key, value);
+  }
+
+  /** 空降分类是否已启用（V2.2.1） */
+  private sbCategoryOn(key: string): boolean {
+    return PlayerPrefs.sbCategoryList(this.sbCategories).indexOf(key) >= 0;
+  }
+
+  /** 切换空降分类：写回 PlayerPrefs 并广播 tick，播放页据此重拉片段 */
+  private toggleSbCategory(key: string): void {
+    const list: Array<string> = PlayerPrefs.sbCategoryList(this.sbCategories);
+    const idx: number = list.indexOf(key);
+    if (idx >= 0) {
+      list.splice(idx, 1);
+    } else {
+      list.push(key);
+    }
+    this.sbCategories = list.join(',');
+    this.savePlayer('sbCategories', this.sbCategories);
+    AppStorage.setOrCreate('muli_sbTick', (AppStorage.get<number>('muli_sbTick') ?? 0) + 1);
+  }
+
+  /** 空降分类开关行（V2.2.1）：名称 + 小字说明 + 右侧开关 */
+  @Builder
+  sbCategoryRow(cat: SponsorCategoryOption) {
+    Row() {
+      Column() {
+        Text(cat.label)
+          .fontSize(15)
+          .fontColor($r('app.color.text_primary'))
+        Text(cat.desc)
+          .fontSize(11)
+          .fontColor($r('app.color.text_tertiary'))
+          .margin({ top: 2 })
+      }
+      .alignItems(HorizontalAlign.Start)
+      .layoutWeight(1)
+
+      Toggle({ type: ToggleType.Switch, isOn: this.sbCategoryOn(cat.key) })
+        .selectedColor($r('app.color.brand_primary'))
+        .onChange((on: boolean) => {
+          const already: boolean = this.sbCategoryOn(cat.key);
+          if (on !== already) {
+            this.toggleSbCategory(cat.key);
+          }
+        })
+    }
+    .width('100%')
+    .padding({ left: 14, right: 14 })
+    .height(ROW_HEIGHT)
+    .alignItems(VerticalAlign.Center)
   }
 
   /** 打开过滤词编辑浮层 */
@@ -170,12 +268,15 @@ export struct SettingsDetailPage {
   /** 二级页标题：按分区取 */
   private pageTitle(): string {
     if (this.section === SECTION_PLAYER) {
-      return '播放器';
+      return '播放设置';
     }
-    if (this.section === SECTION_PLAYPAGE) {
-      return '播放页 · List 分区';
+    if (this.section === SECTION_SECTIONS) {
+      return '版块设置';
     }
-    return '外观 · 通用设置';
+    if (this.section === SECTION_ACCESSIBILITY) {
+      return '辅助功能';
+    }
+    return '通用设置';
   }
 
   // ---------- 通用行 ----------
@@ -374,6 +475,47 @@ export struct SettingsDetailPage {
     .width('100%')
   }
 
+  /** 全屏模式锁定位置行（V2.2.3 补充）：默认左侧 */
+  @Builder
+  lockPosRow() {
+    Column() {
+      Row() {
+        Column({ space: 3 }) {
+          Text('全屏模式锁定位置')
+            .fontSize(15)
+            .fontColor($r('app.color.text_primary'))
+          Text('全屏播放时锁定图标显示在左侧或右侧')
+            .fontSize(11)
+            .fontColor($r('app.color.text_tertiary'))
+            .maxLines(2)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Text(PlayerPrefs.LOCK_POS_LABELS[Math.max(0, Math.min(PlayerPrefs.LOCK_POS_LABELS.length - 1, this.lockPos))])
+          .fontSize(13)
+          .fontColor($r('app.color.text_secondary'))
+          .maxLines(1)
+
+        SymbolGlyph($r('sys.symbol.chevron_down'))
+          .fontSize(13)
+          .fontColor([$r('app.color.text_tertiary')])
+          .margin({ left: 4 })
+      }
+      .width('100%')
+      .constraintSize({ minHeight: ROW_HEIGHT })
+      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+      .alignItems(VerticalAlign.Center)
+      .bindMenu(this.optionMenu('lockPos', PlayerPrefs.LOCK_POS_LABELS,
+        PlayerPrefs.LOCK_POS_LABELS[Math.max(0, Math.min(PlayerPrefs.LOCK_POS_LABELS.length - 1, this.lockPos))]), {
+        placement: Placement.BottomRight
+      })
+
+      this.rowDivider(false)
+    }
+    .width('100%')
+  }
+
   /** 下拉刷新数目行：同上，内部读 @State，改完立刻刷新 */
   @Builder
   recCountRow() {
@@ -472,6 +614,12 @@ export struct SettingsDetailPage {
       this.savePlayer('quality', this.quality);
       return;
     }
+    if (key === 'lockPos') {
+      this.lockPos = index;
+      this.prefs.lockPos = index;
+      this.savePlayer('lockPos', index);
+      return;
+    }
     if (key === AppPrefs.KEY_REC_COUNT) {
       this.recCountIndex = index;
       this.pickNumber(AppPrefs.KEY_REC_COUNT, index);
@@ -503,6 +651,17 @@ export struct SettingsDetailPage {
     if (key === AppPrefs.KEY_DYN_QUICK_ROWS) {
       this.dynQuickRows = index;
       this.pickNumber(AppPrefs.KEY_DYN_QUICK_ROWS, index);
+      return;
+    }
+    if (key === AppPrefs.KEY_REC_FEED) {
+      const prev: number = this.recFeed;
+      this.recFeed = index;
+      this.pickNumber(AppPrefs.KEY_REC_FEED, index);
+      if (prev !== index) {
+        // 来源切换后清掉首页缓存并广播刷新（首页 @StorageLink 订阅 tick）
+        AppStorage.setOrCreate('muli_recFeedTick', (AppStorage.get<number>('muli_recFeedTick') ?? 0) + 1);
+        this.toast('已切换推荐流来源，回到首页自动刷新');
+      }
     }
   }
 
@@ -528,6 +687,27 @@ export struct SettingsDetailPage {
       this.menuRow('增量颜色', '仅在关闭「播放区顶部沉浸」时生效',
         AppPrefs.KEY_TOP_INSET_COLOR, AppPrefs.topInsetLabel(this.topInsetColor),
         AppPrefs.TOP_INSET_LABELS, true)
+    }
+    .width('100%')
+    .backgroundColor($r('app.color.bg_card'))
+    .borderRadius(CARD_RADIUS)
+  }
+
+  /**
+   * 快捷操作（V2.1.6）：只在特定场景改变交互方式的三项。
+   *
+   * 单独一张卡而不是塞进「外观」里 —— 它们改的是「长按 / 展开 / 复制」这类操作习惯，
+   * 和外观观感不是一类；三项都即时生效，不需要重启。
+   */
+  @Builder
+  quickActionGroup() {
+    Column() {
+      this.toggleRow('推荐页长按悬浮弹窗', '开启后可在推荐页长按卡片进行快捷操作',
+        AppPrefs.KEY_QUICK_MENU, this.quickMenu, false)
+      this.toggleRow('横屏模式简介自动展开', '开启后进入横屏视频区简介区域自动展开',
+        AppPrefs.KEY_BRIEF_AUTO_EXPAND, this.briefAutoExpand, false)
+      this.toggleRow('横屏模式简介内容自由复制', '开启后对简介内容可自由选择复制',
+        AppPrefs.KEY_BRIEF_COPY, this.briefCopy, true)
     }
     .width('100%')
     .backgroundColor($r('app.color.bg_card'))
@@ -564,28 +744,79 @@ export struct SettingsDetailPage {
   playerGroup() {
     Column() {
       this.qualityRow()
-      this.toggleRow('后台画中画', '关闭后不再进入小窗，切到后台也不会继续播放',
-        AppPrefs.KEY_PIP_ENABLED, this.pipEnabled, false)
-      this.toggleRow('回到桌面或切换应用自动画中画', '开启后自动开启画中画，否则为手动开启。',
-        AppPrefs.KEY_PIP_AUTO_ENTER, this.pipAutoEnter, false)
-      this.toggleRow('进入/退出画中画不自动暂停', '关闭后，进入或退出画中画时视频自动暂停',
-        AppPrefs.KEY_PIP_KEEP_PLAYING, this.pipKeepPlaying, false)
-      this.toggleRow('画中画显示弹幕', '开启后，画中画将显示视频弹幕',
-        AppPrefs.KEY_PIP_DANMAKU, this.pipDanmaku, false)
-      this.textRow('推荐视频过滤', '关键词以中文逗号「，」隔开，标题命中的视频不再推荐', 'recommend', false)
-      this.textRow('视频弹幕过滤', '关键词以中文逗号「，」隔开，命中的弹幕不会显示', 'danmaku', false)
-      this.menuRow('卡片布局', '推荐页即时生效', AppPrefs.KEY_CARD_LAYOUT,
-        AppPrefs.cardLayoutLabel(this.cardLayout), AppPrefs.CARD_LAYOUT_LABELS, true)
+      this.lockPosRow()
+      this.toggleRow('视频自动播放', '开启后，进入视频后自动播放',
+        AppPrefs.KEY_AUTO_PLAY, this.autoPlay, false)
+      this.toggleRow('移动网络下允许播放', '开启后移动网络也会自动播放，注意流量使用',
+        AppPrefs.KEY_MOBILE_AUTO_PLAY, this.mobileAutoPlay, true)
     }
     .width('100%')
     .backgroundColor($r('app.color.bg_card'))
     .borderRadius(CARD_RADIUS)
   }
 
-  /** 推荐分组：下拉刷新保存 / 刷新数目 / 视频展示（竖屏化视频混排）/ 直播卡片 */
+  /** 画中画分组（V2.2.3 二次补充） */
+  @Builder
+  pipGroup() {
+    Column() {
+      this.toggleRow('后台画中画', '关闭后不再进入小窗，切到后台也不会继续播放',
+        AppPrefs.KEY_PIP_ENABLED, this.pipEnabled, false)
+      this.toggleRow('回到桌面或切换应用自动画中画', '开启后自动开启画中画，否则为手动开启。',
+        AppPrefs.KEY_PIP_AUTO_ENTER, this.pipAutoEnter, false)
+      this.toggleRow('进入/退出画中画不自动暂停', '关闭后，进入或退出画中画时视频自动暂停',
+        AppPrefs.KEY_PIP_KEEP_PLAYING, this.pipKeepPlaying, false)
+      this.toggleRow('画中画显示弹幕', '开启后，画中画将显示视频弹幕（占位，后续版本接入）',
+        AppPrefs.KEY_PIP_DANMAKU, this.pipDanmaku, true)
+    }
+    .width('100%')
+    .backgroundColor($r('app.color.bg_card'))
+    .borderRadius(CARD_RADIUS)
+  }
+
+  /** 过滤词分组（V2.2.3 二次补充） */
+  @Builder
+  filterGroup() {
+    Column() {
+      this.textRow('推荐视频过滤', '关键词以中文逗号「，」隔开，标题命中的视频不再推荐', 'recommend', false)
+      this.textRow('视频弹幕过滤', '关键词以中文逗号「，」隔开，命中的弹幕不会显示', 'danmaku', true)
+    }
+    .width('100%')
+    .backgroundColor($r('app.color.bg_card'))
+    .borderRadius(CARD_RADIUS)
+  }
+
+  /** 杂项分组（V2.2.3 二次补充）：占位，后续版本补充 */
+  @Builder
+  miscGroup() {
+    Column() {
+      Row() {
+        Column({ space: 3 }) {
+          Text('更多设置')
+            .fontSize(15)
+            .fontColor($r('app.color.text_primary'))
+          Text('占位，后续版本补充')
+            .fontSize(11)
+            .fontColor($r('app.color.text_tertiary'))
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: ROW_HEIGHT })
+      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+      .alignItems(VerticalAlign.Center)
+    }
+    .width('100%')
+    .backgroundColor($r('app.color.bg_card'))
+    .borderRadius(CARD_RADIUS)
+  }
+
+  /** 推荐分组：卡片布局 / 下拉刷新保存 / 刷新数目 / 视频展示（竖屏化视频混排）/ 直播卡片 */
   @Builder
   recommendGroup() {
     Column() {
+      this.menuRow('卡片布局', '推荐页即时生效', AppPrefs.KEY_CARD_LAYOUT,
+        AppPrefs.cardLayoutLabel(this.cardLayout), AppPrefs.CARD_LAYOUT_LABELS, false)
       this.toggleRow('下拉刷新内容保存', '关闭后，下拉刷新不再保存前置内容',
         AppPrefs.KEY_REC_SAVE, this.recSave, false)
       this.recCountRow()
@@ -768,6 +999,71 @@ export struct SettingsDetailPage {
     .borderRadius(CARD_RADIUS)
   }
 
+  /**
+   * 空降助手分组（V2.2.1）：总开关 + 「助手配置 去配置」展开分类开关。
+   *
+   * - 总开关默认关闭，标题下带小字说明；开启后播放页按启用分类自动跳过空降片段；
+   * - 「助手配置」行点击「去配置」在本页向下展开分类开关卡（参考更新日志的展开样式），
+   *   开关即时生效并写入 PlayerPrefs.sbCategories；
+   * - 分类清单对齐 SponsorCategory 的主流类目（赞助广告 / 自我推广 / 三方推广 /
+   *   互动求三连 / 精彩看点 / 开场 / 结尾 / 回顾预告 / 填充 / 音乐相关）。
+   */
+  @Builder
+  sponsorBlockGroup() {
+    Column() {
+      this.toggleRow('空降助手', '开启后，播放页自动跳过下方启用类别的空降片段',
+        AppPrefs.KEY_SB_ENABLED, this.sbEnabled, false)
+      Row() {
+        Text('助手配置')
+          .fontSize(15)
+          .fontColor($r('app.color.text_primary'))
+        Blank()
+        Text('去配置')
+          .fontSize(13)
+          .fontColor($r('app.color.brand_primary'))
+        SymbolGlyph($r(this.sbConfigOpen ? 'sys.symbol.chevron_up' : 'sys.symbol.chevron_down'))
+          .fontSize(12)
+          .fontColor([$r('app.color.text_tertiary')])
+      }
+      .width('100%')
+      .height(ROW_HEIGHT)
+      .padding({ left: 14, right: 14 })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.sbConfigOpen = !this.sbConfigOpen;
+      })
+
+      if (this.sbConfigOpen && this.sbEnabled) {
+        Column() {
+          this.sectionLabel('跳过类别')
+          ForEach(SPONSOR_CATEGORIES, (cat: SponsorCategoryOption) => {
+            this.sbCategoryRow(cat)
+          }, (cat: SponsorCategoryOption) => cat.key)
+        }
+        .width('100%')
+        .backgroundColor($r('app.color.bg_field'))
+        .borderRadius(CARD_RADIUS)
+        .margin({ top: 8 })
+      }
+    }
+    .width('100%')
+    .backgroundColor($r('app.color.bg_card'))
+    .borderRadius(CARD_RADIUS)
+  }
+
+  /** 视频推荐分组（V2.2.1）：推荐流来源（手机端 / Web端），切换后回首页自动刷新 */
+  @Builder
+  recFeedGroup() {
+    Column() {
+      this.menuRow('推荐流来源', '两端口推荐结果不同，切换后回到首页自动刷新',
+        AppPrefs.KEY_REC_FEED, AppPrefs.recFeedLabel(this.recFeed),
+        AppPrefs.REC_FEED_LABELS, true)
+    }
+    .width('100%')
+    .backgroundColor($r('app.color.bg_card'))
+    .borderRadius(CARD_RADIUS)
+  }
+
   build() {
     HdsNavDestination() {
       Stack({ alignContent: Alignment.Top }) {
@@ -780,24 +1076,30 @@ export struct SettingsDetailPage {
             if (this.section === SECTION_PLAYER) {
               this.sectionLabel('播放器')
               this.playerGroup()
+              this.sectionLabel('画中画')
+              this.pipGroup()
+              this.sectionLabel('过滤词')
+              this.filterGroup()
+              this.sectionLabel('杂项')
+              this.miscGroup()
+            } else if (this.section === SECTION_SECTIONS) {
               this.sectionLabel('推荐版块')
               this.recommendGroup()
               this.sectionLabel('动态版块')
               this.dynamicGroup()
-            } else if (this.section === SECTION_PLAYPAGE) {
               this.sectionLabel('播放页 · List 分区')
               this.playPageGroup()
+            } else if (this.section === SECTION_ACCESSIBILITY) {
+              this.sectionLabel('空降助手')
+              this.sponsorBlockGroup()
+              this.sectionLabel('视频推荐')
+              this.recFeedGroup()
             } else {
-              this.sectionLabel('外观 · 通用设置')
+              this.sectionLabel('通用设置')
               this.appearanceGroup()
+              this.sectionLabel('快捷操作')
+              this.quickActionGroup()
             }
-
-            Text(`沐哩 MuLi  ${AppVersion.label()}`)
-              .width('100%')
-              .fontSize(11)
-              .fontColor($r('app.color.text_tertiary'))
-              .textAlign(TextAlign.Center)
-              .margin({ top: 24, bottom: 40 })
           }
           .width('100%')
           .padding({ left: PAGE_PADDING, right: PAGE_PADDING })

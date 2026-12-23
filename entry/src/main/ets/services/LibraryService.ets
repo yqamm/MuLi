@@ -149,7 +149,8 @@ export class LibraryService {
    * keyword 非空时走服务端检索（网页端收藏夹内的搜索就是同一个接口 + keyword），
    * 只搜标题，命中后同样按 mtime 倒序返回；此时 hasMore 恒为 false（搜索不分页）。
    */
-  static async favMedias(mediaId: number, pn: number, keyword: string = ''): Promise<FavPage> {
+  static async favMedias(mediaId: number, pn: number, keyword: string = '',
+    order: string = 'mtime'): Promise<FavPage> {
     const page: FavPage = new FavPage();
     if (mediaId <= 0) {
       return page;
@@ -159,7 +160,7 @@ export class LibraryService {
     query['pn'] = `${Math.max(1, pn)}`;
     query['ps'] = `${LibraryService.PAGE_SIZE}`;
     query['keyword'] = keyword.trim();
-    query['order'] = 'mtime';
+    query['order'] = order.length > 0 ? order : 'mtime';
     query['type'] = '0';
     query['tid'] = '0';
     query['platform'] = 'web';
@@ -259,6 +260,117 @@ export class LibraryService {
       }
     }
     return parts.join(',');
+  }
+
+  // ---------------- 收藏夹管理（V2.1.8） ----------------
+
+  /** 新建收藏夹：返回新夹 id（接口成功时 data.id） */
+  static async createFolder(title: string, privacy: number = 0): Promise<number> {
+    const name: string = title.trim();
+    if (name.length === 0) {
+      throw new Error('收藏夹名称不能为空');
+    }
+    const form: Record<string, string> = {};
+    form['title'] = name;
+    form['privacy'] = `${privacy}`;
+    form['csrf'] = LibraryService.csrf();
+    const body: Record<string, Object> = await BiliHttp.postForm(
+      BiliHttp.API_HOST, '/x/v3/fav/folder/add', form, 'https://www.bilibili.com/');
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      throw new Error(LibraryService.reason(code, J.str(body, 'message'), '新建收藏夹'));
+    }
+    const id: number = J.num(J.obj(body, 'data'), 'id');
+    console.info(`${TAG} createFolder ${name} -> ${id}`);
+    // 新夹没有内容，之前缓存的封面/列表都不该再沿用
+    LibraryService.coverCache.clear();
+    return id;
+  }
+
+  /** 编辑收藏夹（改名 / 公开性）：media_id + title + privacy */
+  static async editFolder(mediaId: number, title: string, privacy: number = 0): Promise<void> {
+    const name: string = title.trim();
+    if (mediaId <= 0 || name.length === 0) {
+      throw new Error('收藏夹信息不完整');
+    }
+    const form: Record<string, string> = {};
+    form['media_id'] = `${mediaId}`;
+    form['title'] = name;
+    form['privacy'] = `${privacy}`;
+    form['csrf'] = LibraryService.csrf();
+    const body: Record<string, Object> = await BiliHttp.postForm(
+      BiliHttp.API_HOST, '/x/v3/fav/folder/edit', form, 'https://www.bilibili.com/');
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      throw new Error(LibraryService.reason(code, J.str(body, 'message'), '编辑收藏夹'));
+    }
+    console.info(`${TAG} editFolder ${mediaId} -> ${name}`);
+  }
+
+  /** 删除收藏夹：media_ids 支持逗号拼多个 */
+  static async deleteFolder(mediaId: number): Promise<void> {
+    if (mediaId <= 0) {
+      throw new Error('收藏夹信息不完整');
+    }
+    const form: Record<string, string> = {};
+    form['media_ids'] = `${mediaId}`;
+    form['csrf'] = LibraryService.csrf();
+    const body: Record<string, Object> = await BiliHttp.postForm(
+      BiliHttp.API_HOST, '/x/v3/fav/folder/del', form, 'https://www.bilibili.com/');
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      throw new Error(LibraryService.reason(code, J.str(body, 'message'), '删除收藏夹'));
+    }
+    LibraryService.coverCache.delete(mediaId);
+    console.info(`${TAG} deleteFolder ${mediaId}`);
+  }
+
+  /** 一键清空失效视频（pilinara 同款）：服务端把该夹里已删除 / 私密的稿件摘掉 */
+  static async cleanInvalid(mediaId: number): Promise<void> {
+    if (mediaId <= 0) {
+      throw new Error('收藏夹信息不完整');
+    }
+    const form: Record<string, string> = {};
+    form['media_id'] = `${mediaId}`;
+    form['csrf'] = LibraryService.csrf();
+    const body: Record<string, Object> = await BiliHttp.postForm(
+      BiliHttp.API_HOST, '/x/v3/fav/resource/clean', form,
+      `https://www.bilibili.com/medialist/detail/ml${mediaId}`);
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      throw new Error(LibraryService.reason(code, J.str(body, 'message'), '清空失效视频'));
+    }
+    LibraryService.coverCache.delete(mediaId);
+    console.info(`${TAG} cleanInvalid ${mediaId}`);
+  }
+
+  /** 批量移出收藏夹：resources = `aid:aid:...`（网页端收藏夹多选删除的同一接口） */
+  static async batchRemove(mediaId: number, aids: Array<number>): Promise<void> {
+    if (mediaId <= 0 || aids.length === 0) {
+      return;
+    }
+    const parts: Array<string> = [];
+    for (let i = 0; i < aids.length; i++) {
+      if (aids[i] > 0) {
+        parts.push(`${aids[i]}`);
+      }
+    }
+    if (parts.length === 0) {
+      return;
+    }
+    const form: Record<string, string> = {};
+    form['resources'] = parts.join(':');
+    form['media_id'] = `${mediaId}`;
+    form['csrf'] = LibraryService.csrf();
+    const body: Record<string, Object> = await BiliHttp.postForm(
+      BiliHttp.API_HOST, '/x/v3/fav/resource/batch/del', form,
+      `https://www.bilibili.com/medialist/detail/ml${mediaId}`);
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      throw new Error(LibraryService.reason(code, J.str(body, 'message'), '批量删除'));
+    }
+    LibraryService.coverCache.delete(mediaId);
+    console.info(`${TAG} batchRemove ${mediaId} count=${parts.length}`);
   }
 
   // ---------------- 观看历史 ----------------

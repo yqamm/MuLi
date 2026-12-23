@@ -1,9 +1,12 @@
 import { BiliHttp, BiliCookie, J } from './BiliHttp';
 import { WbiSign } from './WbiSign';
 import { DynamicService } from './DynamicService';
+import { AuthService } from './AuthService';
 import {
   DynamicCard,
   FollowTag,
+  RelationPage,
+  RelationUser,
   SpaceArchivePage,
   SpaceBangumi,
   SpaceBangumiPage,
@@ -69,8 +72,45 @@ export class SpaceService {
       SpaceService.fillFromAccInfo(space, info);
       space.resolved = true;
     }
+    // acc/info 的 is_followed 在登录态下并不可靠（经常回 0），关系接口才准（V2.1.7）
+    const relation: boolean | null = await SpaceService.relationFollowed(mid);
+    if (relation !== null) {
+      space.followed = relation;
+    }
     await SpaceService.fillCounters(space);
     return space;
+  }
+
+  /**
+   * 关注状态：/x/relation?fid= 的 attribute 才是权威值。
+   * 2 = 已关注、6 = 互粉、128 = 特别关注；未登录或接口失败返回 null（保留原值）。
+   */
+  private static async relationFollowed(mid: number): Promise<boolean | null> {
+    if (mid <= 0 || !BiliCookie.isLogin()) {
+      return null;
+    }
+    try {
+      const query: Record<string, string> = {};
+      query['fid'] = `${mid}`;
+      const body: Record<string, Object> = await BiliHttp.getJson(
+        BiliHttp.API_HOST, '/x/relation', query, `https://space.bilibili.com/${mid}`);
+      const code: number = J.num(body, 'code');
+      const attribute: number = J.num(J.obj(body, 'data'), 'attribute');
+      console.info(`${TAG} relation mid=${mid} code=${code} attribute=${attribute}`);
+      if (code !== 0) {
+        return null;
+      }
+      return attribute === 2 || attribute === 6 || attribute === 128;
+    } catch (err) {
+      console.warn(`${TAG} relation failed: ${String(err)}`);
+      return null;
+    }
+  }
+
+  /** 供播放页作者栏用：只要布尔值，未登录 / 失败按「未关注」处理 */
+  static async isFollowing(mid: number): Promise<boolean> {
+    const followed: boolean | null = await SpaceService.relationFollowed(mid);
+    return followed === true;
   }
 
   private static async accInfo(mid: number): Promise<Record<string, Object> | null> {
@@ -180,13 +220,55 @@ export class SpaceService {
       throw new Error(message.length > 0 ? message : `投稿接口返回 ${code}`);
     }
     const data: Record<string, Object> = J.obj(body, 'data');
+    SpaceService.parseArchiveCards(result, data, mid, pageSize);
+    console.info(`${TAG} archives mid=${mid} page=${page} got=${result.cards.length} total=${result.total}`);
+    return result;
+  }
+
+  /**
+   * UP 主主页二级搜索（V2.1.7）：在该 UP 主自己的投稿里按关键词检索。
+   *
+   * 与投稿列表同一个接口，只多一个 keyword；标题里的 `<em class="keyword">` 高亮标记
+   * 不能直接上屏，先剥标签再解码 HTML 实体，否则列表里会出现一堆 `&amp;`。
+   */
+  static async searchArchives(mid: number, keyword: string, page: number,
+    pageSize: number): Promise<SpaceArchivePage> {
+    const result: SpaceArchivePage = new SpaceArchivePage();
+    result.page = page;
+    const params: Record<string, string> = {};
+    params['mid'] = `${mid}`;
+    params['keyword'] = keyword;
+    params['ps'] = `${pageSize}`;
+    params['pn'] = `${page}`;
+    params['tid'] = '0';
+    params['order'] = 'pubdate';
+    params['platform'] = 'web';
+    params['web_location'] = '333.1387';
+    params['order_avoided'] = 'true';
+    const query: Record<string, string> = await WbiSign.signQuery(params);
+    const body: Record<string, Object> = await BiliHttp.getJson(
+      BiliHttp.API_HOST, '/x/space/wbi/arc/search', query, `https://space.bilibili.com/${mid}`);
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      const message: string = J.str(body, 'message');
+      throw new Error(message.length > 0 ? message : `搜索接口返回 ${code}`);
+    }
+    const data: Record<string, Object> = J.obj(body, 'data');
+    SpaceService.parseArchiveCards(result, data, mid, pageSize);
+    console.info(`${TAG} search mid=${mid} page=${page} keyword=${keyword} got=${result.cards.length} total=${result.total}`);
+    return result;
+  }
+
+  /** 投稿列表 / 搜索共用的 vlist 解析 */
+  private static parseArchiveCards(result: SpaceArchivePage, data: Record<string, Object>,
+    mid: number, pageSize: number): void {
     const pageInfo: Record<string, Object> = J.obj(data, 'page');
     result.total = J.num(pageInfo, 'count');
     const list: Record<string, Object> = J.obj(data, 'list');
     const vlist: Array<Object> = J.arr(list, 'vlist');
     for (let i = 0; i < vlist.length; i++) {
       const item: Record<string, Object> = vlist[i] as Record<string, Object>;
-      const title: string = J.str(item, 'title');
+      const title: string = SpaceService.cleanTitle(J.str(item, 'title'));
       if (title.length === 0) {
         continue;
       }
@@ -211,9 +293,15 @@ export class SpaceService {
       });
     }
     result.hasMore = result.cards.length >= pageSize &&
-      (result.total === 0 || page * pageSize < result.total);
-    console.info(`${TAG} archives mid=${mid} page=${page} got=${result.cards.length} total=${result.total}`);
-    return result;
+      (result.total === 0 || result.page * pageSize < result.total);
+  }
+
+  /** 搜索结果标题：去掉 <em class="keyword"> 并解码常见 HTML 实体 */
+  private static cleanTitle(raw: string): string {
+    let text: string = raw.replace(/<\/?em[^>]*>/g, '');
+    text = text.replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ');
+    return text.trim();
   }
 
   /**
@@ -297,6 +385,176 @@ export class SpaceService {
       });
     }
     return result;
+  }
+
+  /**
+   * 关注列表（V2.1.8 关注页）。
+   *
+   * 两条接口分工（对照 PiliNara MemberHttp.followUpGroup / FollowHttp.followings）：
+   * - 「全部」走 `/x/relation/followings?vmid=&pn=&ps=`；
+   * - 指定分组走 `/x/relation/tag?mid=&tagid=&pn=&ps=`，**不能**给 followings 带 tagid ——
+   *   实测带 tagid 会被忽略，永远返回全部关注（V2.1.8 修过这个坑）。
+   * - attribute 2/6/128 都表示已关注。
+   */
+  static async followings(mid: number, tagid: number, pn: number, ps: number = 20): Promise<RelationPage> {
+    if (tagid !== 0) {
+      return SpaceService.followingsOfTag(mid, tagid, pn, ps);
+    }
+    const page: RelationPage = new RelationPage();
+    page.page = pn;
+    if (mid <= 0) {
+      return page;
+    }
+    const query: Record<string, string> = {};
+    query['vmid'] = `${mid}`;
+    query['pn'] = `${Math.max(1, pn)}`;
+    query['ps'] = `${ps}`;
+    query['order'] = 'desc';
+    query['order_type'] = 'user';
+    const body: Record<string, Object> = await BiliHttp.getJson(
+      BiliHttp.API_HOST, '/x/relation/followings', query, `https://space.bilibili.com/${mid}/fans/follow`);
+    SpaceService.fillRelationPage(page, body, pn, ps);
+    console.info(`${TAG} followings mid=${mid} tag=${tagid} page=${pn} got=${page.items.length} total=${page.total}`);
+    return page;
+  }
+
+  /**
+   * 某个关注分组下的人：`/x/relation/tag?mid=&tagid=&pn=&ps=`
+   *
+   * 与 followings 的差别：data 直接是数组（不是 {list,total}），所以没有 total，
+   * hasMore 只能按「这一页是否拿满」判断。
+   */
+  private static async followingsOfTag(mid: number, tagid: number, pn: number,
+    ps: number = 20): Promise<RelationPage> {
+    const page: RelationPage = new RelationPage();
+    page.page = pn;
+    if (mid <= 0) {
+      return page;
+    }
+    const query: Record<string, string> = {};
+    query['mid'] = `${mid}`;
+    query['tagid'] = `${tagid}`;
+    query['pn'] = `${Math.max(1, pn)}`;
+    query['ps'] = `${ps}`;
+    query['order_type'] = '';
+    const body: Record<string, Object> = await BiliHttp.getJson(
+      BiliHttp.API_HOST, '/x/relation/tag', query, `https://space.bilibili.com/${mid}/fans/follow`);
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      const message: string = J.str(body, 'message');
+      if (code === -101) {
+        throw new Error('账号未登录，请先登录');
+      }
+      throw new Error(message.length > 0 ? message : `分组加载失败（${code}）`);
+    }
+    const list: Array<Object> = J.arr(body, 'data');
+    page.items = SpaceService.parseRelationRows(list);
+    page.hasMore = page.items.length >= ps;
+    console.info(`${TAG} followingsOfTag mid=${mid} tag=${tagid} page=${pn} got=${page.items.length}`);
+    return page;
+  }
+
+  /** 粉丝列表：`/x/relation/followers`，字段与关注列表一致 */
+  static async followers(mid: number, pn: number, ps: number = 20): Promise<RelationPage> {
+    const page: RelationPage = new RelationPage();
+    page.page = pn;
+    if (mid <= 0) {
+      return page;
+    }
+    const query: Record<string, string> = {};
+    query['vmid'] = `${mid}`;
+    query['pn'] = `${Math.max(1, pn)}`;
+    query['ps'] = `${ps}`;
+    const body: Record<string, Object> = await BiliHttp.getJson(
+      BiliHttp.API_HOST, '/x/relation/followers', query, `https://space.bilibili.com/${mid}/fans/fans`);
+    SpaceService.fillRelationPage(page, body, pn, ps);
+    console.info(`${TAG} followers mid=${mid} page=${pn} got=${page.items.length} total=${page.total}`);
+    return page;
+  }
+
+  /** 关注 / 粉丝接口的公共解析（两个接口的 data.list 结构一致） */
+  private static fillRelationPage(page: RelationPage, body: Record<string, Object>,
+    pn: number, ps: number): void {
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      const message: string = J.str(body, 'message');
+      if (code === -101) {
+        throw new Error('账号未登录，请先登录');
+      }
+      if (code === 22007) {
+        throw new Error('对方设置了隐私，关注列表不可见');
+      }
+      throw new Error(message.length > 0 ? message : `列表加载失败（${code}）`);
+    }
+    const data: Record<string, Object> = J.obj(body, 'data');
+    page.total = J.num(data, 'total');
+    const list: Array<Object> = J.arr(data, 'list');
+    page.items = SpaceService.parseRelationRows(list);
+    page.hasMore = page.items.length >= ps && (page.total === 0 || pn * ps < page.total);
+  }
+
+  /**
+   * 关注 / 粉丝行解析（两个接口的 list 元素字段一致）。
+   *
+   * 记住两件事：attribute 2/6/128 才算已关注（1 = 未关注）；fans 字段才是粉丝数。
+   */
+  private static parseRelationRows(list: Array<Object>): Array<RelationUser> {
+    const items: Array<RelationUser> = [];
+    for (let i = 0; i < list.length; i++) {
+      const raw: Record<string, Object> = list[i] as Record<string, Object>;
+      const user: RelationUser = new RelationUser();
+      user.mid = J.num(raw, 'mid');
+      user.name = J.str(raw, 'uname');
+      user.face = J.str(raw, 'face').replace(/^http:/, 'https:');
+      user.sign = J.str(raw, 'sign');
+      user.follower = J.num(raw, 'fans');
+      const attr: number = J.num(raw, 'attribute');
+      user.followed = attr === 2 || attr === 6 || attr === 128;
+      const verify: Record<string, Object> = J.obj(raw, 'official_verify');
+      if (J.num(verify, 'type') >= 0) {
+        user.official = J.str(verify, 'desc');
+      }
+      if (user.mid > 0 && user.name.length > 0) {
+        items.push(user);
+      }
+    }
+    return items;
+  }
+
+  /** 目标 mid 是不是自己（分组接口不返 attribute，靠这个判断要不要补已关注） */
+  static isSelf(mid: number): boolean {
+    return mid > 0 && mid === SpaceService.selfMid();
+  }
+
+  /** 本地登录态里的 mid（0 = 未登录）；与 LibraryService.mid() 同源，避免互相 import */
+  static selfMid(): number {
+    const fromCookie: number = BiliCookie.mid();
+    if (fromCookie > 0) {
+      return fromCookie;
+    }
+    return AuthService.current().mid;
+  }
+
+  /** 新建关注分组：`/x/relation/tag/create`，返回新 tagid */
+  static async createTag(name: string): Promise<number> {
+    SpaceService.requireLogin();
+    const title: string = name.trim();
+    if (title.length === 0) {
+      throw new Error('分组名称不能为空');
+    }
+    const form: Record<string, string> = {};
+    form['tag'] = title;
+    form['csrf'] = BiliCookie.csrf();
+    const body: Record<string, Object> = await BiliHttp.postForm(
+      BiliHttp.API_HOST, '/x/relation/tag/create', form, 'https://space.bilibili.com/');
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      const message: string = J.str(body, 'message');
+      throw new Error(message.length > 0 ? message : `新建分组失败（${code}）`);
+    }
+    const tagid: number = J.num(J.obj(body, 'data'), 'tagid');
+    console.info(`${TAG} createTag ${title} -> ${tagid}`);
+    return tagid;
   }
 
   /**

@@ -2,18 +2,18 @@ import { HdsNavDestination, ScrollEffectType, hdsMaterial } from '@kit.UIDesignK
 import { LengthMetrics } from '@kit.ArkUI';
 import { MaterialScope } from '../common/Materials';
 import { CARD_RADIUS, PAGE_PADDING } from '../common/DesignSpec';
-import { AppVersion } from '../common/AppVersion';
 
-/** 一级总览卡片与二级页的路由名（三个细则页共用 SettingsDetailPage，按 section 区分） */
+/** 一级总览卡片与二级页的路由名（细则页共用 SettingsDetailPage，按 section 区分） */
 const ROUTE_APPEARANCE: string = 'settings_appearance';
 const ROUTE_PLAYER: string = 'settings_player';
-const ROUTE_PLAYPAGE: string = 'settings_playpage';
+const ROUTE_SECTIONS: string = 'settings_sections';
+const ROUTE_ACCESSIBILITY: string = 'settings_accessibility';
 
 /**
- * 设置一级总览页（V2.0.5），入口在「我的 → 沐哩设置」。
+ * 设置一级总览页（V2.2.1 文案修订），入口在「我的 → 沐哩设置」。
  *
- * 只做「目录」：竖排三张卡片（外观 · 通用设置 / 播放器 / 播放页 · List 分区），
- * 点进去才是细则页。这样设置项再怎么加，一级页也只有三行，不会越滚越长。
+ * 只做「目录」：竖排四张卡片（通用设置 / 播放设置 / 版块设置 / 辅助功能），
+ * 点进去才是细则页。这样设置项再怎么加，一级页也只有四行，不会越滚越长。
  * 卡片整行左对齐铺满，不做居中排布。
  */
 @Component
@@ -85,21 +85,17 @@ export struct SettingsPage {
             .width('100%')
             .height(64)
 
-          this.entryCard($r('sys.symbol.paintbrush'), '外观 · 通用设置',
+          this.entryCard($r('sys.symbol.paintbrush'), '通用设置',
             '底部隐藏、默认启动页、UP 主过长名称、播放区顶部沉浸与增量颜色', ROUTE_APPEARANCE)
 
-          this.entryCard($r('sys.symbol.play_circle'), '播放器',
-            '播放质量、播放行为、推荐视频与弹幕过滤词、推荐设置与卡片布局', ROUTE_PLAYER)
+          this.entryCard($r('sys.symbol.play_circle'), '播放设置',
+            '播放质量、播放行为、推荐视频数量与弹幕过滤词', ROUTE_PLAYER)
 
-          this.entryCard($r('sys.symbol.list_bullet'), '播放页 · List 分区',
-            '显示 List、跟随界面移动隐藏、首页分区勾选', ROUTE_PLAYPAGE)
+          this.entryCard($r('sys.symbol.list_bullet'), '版块设置',
+            '推荐版块、动态版块、播放页 · List 分区与首页分区勾选', ROUTE_SECTIONS)
 
-          Text(`沐哩 MuLi  ${AppVersion.label()}`)
-            .width('100%')
-            .fontSize(11)
-            .fontColor($r('app.color.text_tertiary'))
-            .textAlign(TextAlign.Center)
-            .margin({ top: 24, bottom: 40 })
+          this.entryCard($r('sys.symbol.hand_thumbsup'), '辅助功能',
+            '空降助手、视频推荐流来源', ROUTE_ACCESSIBILITY)
         }
         .width('100%')
         .padding({ left: PAGE_PADDING, right: PAGE_PADDING })

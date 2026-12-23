@@ -8,7 +8,7 @@ import { LevelBadge } from '../components/LevelBadge';
 import { VideoCardView } from '../components/VideoCardView';
 import { PAGE_PADDING, TITLE_CTRL_TEXT_SIZE, TITLE_ICON_HIT } from '../common/DesignSpec';
 import { shortCount } from '../common/Format';
-import { VideoCard, VideoOpenParam } from '../model/BiliModels';
+import { VideoCard, UserOpenParam, VideoOpenParam } from '../model/BiliModels';
 import { SearchBatch, SearchMedia, SearchService, SearchUser } from '../services/SearchService';
 
 /** 结果列表的列间距 */
@@ -837,7 +837,10 @@ export struct SearchPage {
       .padding({ left: PAGE_PADDING, right: PAGE_PADDING, top: 10, bottom: 10 })
       .alignItems(VerticalAlign.Top)
       .onClick(() => {
-        this.toast(`UP 主主页待建设：${user.uname}`);
+        if (this.pathStack === undefined || user.mid <= 0) {
+          return;
+        }
+        pushParamPage(this.pathStack, 'user', new UserOpenParam(user.mid));
       })
     }
   }

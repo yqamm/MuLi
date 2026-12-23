@@ -2,13 +2,14 @@ import { emptyVideoCard, VideoCard } from '../model/BiliModels';
 import { PAGE_PADDING } from '../common/DesignSpec';
 import { durationText, pubDateText } from '../common/Format';
 import { AppPrefs } from '../services/AppPrefs';
+import { VideoStats } from './VideoStats';
 
 /**
  * 视频卡片（推荐流 / 排行榜共用）。
  *
  * 统一的「三行信息」结构（V2.0.3）：
  *   a. 标题（单行，超出省略）
- *   b. 竖屏标记（仅竖屏视频）+ 播放量 + 弹幕数
+ *   b. 竖屏标记（仅竖屏视频）+ 播放量 + 弹幕数 + 投币数（V2.2.2：图标 + 数字）
  *   c. 已关注标记 + UP 主名 + 发布日期 yy/MM/dd + 更多三点（占位）
  * 封面保留角标（排行榜名次 / 推荐理由）与右下角时长。
  *
@@ -120,7 +121,7 @@ export struct VideoCardView {
           this.onCardTap(this.card);
         })
 
-      // b. 竖屏提示 + 播放量 + 弹幕数
+      // b. 竖屏提示 + 播放量 / 弹幕数 / 投币数（V2.2.2 起一律图标 + 数字）
       Row({ space: 5 }) {
         if (this.card.vertical) {
           Text('竖屏')
@@ -129,24 +130,18 @@ export struct VideoCardView {
             .padding({ left: 4, right: 4, top: 1, bottom: 1 })
             .backgroundColor($r('app.color.brand_tint'))
             .borderRadius(3)
+            .flexShrink(0)
         }
-        if (this.card.viewText.length > 0) {
-          Text(this.card.viewText)
-            .fontSize(this.subSize())
-            .fontColor($r('app.color.text_tertiary'))
-            .maxLines(1)
-        }
-        if (this.card.danmuText.length > 0) {
-          Text('·')
-            .fontSize(this.subSize())
-            .fontColor($r('app.color.text_tertiary'))
-          Text(this.card.danmuText)
-            .fontSize(this.subSize())
-            .fontColor($r('app.color.text_tertiary'))
-            .maxLines(1)
-            .layoutWeight(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
+        VideoStats({
+          play: this.card.viewText,
+          danmu: this.card.danmuText,
+          coin: this.card.coinText ?? '',
+          iconSize: this.compact ? 10 : 11,
+          textSize: this.subSize(),
+          tint: $r('app.color.text_tertiary'),
+          gap: 6
+        })
+          .layoutWeight(1)
       }
       .width('100%')
       .margin({ top: 3 })

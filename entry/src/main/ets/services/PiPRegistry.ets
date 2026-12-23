@@ -39,4 +39,20 @@ export class PiPRegistry {
     PiPRegistry.owner = '';
     PiPRegistry.stopper = null;
   }
+
+  /**
+   * 小窗当前是否归本页所有（V2.1.7）。
+   *
+   * 页面实例可能有多份，僵尸自检 / 播放权抢占 / 设置变更都会走到 stopPiP；
+   * 如果不看归属就关窗，旧页面会把新页面刚起的小窗掐掉 ——
+   * 用户看到的就是「小窗刚出来就冻住 / 直接消失」。
+   */
+  static isOwner(id: string): boolean {
+    return id.length > 0 && PiPRegistry.owner === id;
+  }
+
+  /** 当前归属页（诊断用） */
+  static ownerPage(): string {
+    return PiPRegistry.owner;
+  }
 }

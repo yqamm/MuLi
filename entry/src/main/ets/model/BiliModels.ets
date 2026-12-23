@@ -20,6 +20,8 @@ export interface VideoCard {
   pubTs: number;
   viewText: string;
   danmuText: string;
+  /** 投币数（V2.2.2：播放页推荐信息区第三行用；只有相关推荐接口带 stat.coin） */
+  coinText?: string;
   likeText: string;
   replyText: string;
   /** 封面左上角角标：排行榜的名次等 */
@@ -29,6 +31,8 @@ export interface VideoCard {
   vertical: boolean;
   /** 分区名（如「单机游戏」）：只有相关推荐接口会带，播放页推荐行用来解释「为什么推这条」 */
   tname?: string;
+  /** 稿件标签（V2.2.2：搜索接口的 tag 字段，推荐算法做偏好打分用） */
+  tags?: Array<string>;
 }
 
 /** 直播卡片 */
@@ -210,6 +214,18 @@ export class UserOpenParam {
   }
 }
 
+/** 打开 UP 主主页二级搜索页的路由参数（pushPathByName('userSearch', param)） */
+export class UserSearchParam {
+  mid: number = 0;
+  /** UP 主昵称：只用于「搜索「xxx」的视频」提示文案，作用域始终是 mid */
+  name: string = '';
+
+  constructor(mid: number, name: string) {
+    this.mid = mid;
+    this.name = name;
+  }
+}
+
 /**
  * 动态页顶部「快捷 UP 主」行的一个头像项。
  * 数据源有两个：关注列表接口 uplist（完整、有序）+ 已加载动态里的作者去重（兜底）。
@@ -296,6 +312,16 @@ export class VideoDetail {
   followerText: string = '';
   /** 投稿数（space/navnum 补充，拉取失败留空） */
   archiveText: string = '';
+  /**
+   * 稿件标签（V2.1.6，横屏简介区展示）。
+   *
+   * view 接口不再返回标签，得单独打 `/x/tag/archive/tags`；拉失败就留空，简介区不显示标签行。
+   */
+  tags: Array<string> = [];
+  /** 所属合集（V2.1.6；散稿为 null，不显示合集版块） */
+  season: VideoSeason | null = null;
+  /** 分区名（V2.2.2：推荐偏好记录用） */
+  tname: string = '';
 
   clone(): VideoDetail {
     const copy: VideoDetail = new VideoDetail();
@@ -320,6 +346,9 @@ export class VideoDetail {
     copy.authorMid = this.authorMid;
     copy.followerText = this.followerText;
     copy.archiveText = this.archiveText;
+    copy.tags = this.tags.slice();
+    copy.season = this.season;
+    copy.tname = this.tname;
     return copy;
   }
 }
@@ -328,6 +357,51 @@ export class VideoDetail {
 export class AuthorStat {
   followerText: string = '';
   archiveText: string = '';
+}
+
+/**
+ * 视频合集（V2.1.6）里的一集。
+ *
+ * 数据源是 view 接口的 `ugc_season.sections[].episodes[]`：
+ * 合集 / 系列在 B 站是同一套结构（`ugc_season`），一节下挂若干集，
+ * 每集自带 bvid / aid / cid，点开就是播这一集，不必再查详情。
+ */
+export class SeasonEpisode {
+  bvid: string = '';
+  aid: number = 0;
+  cid: number = 0;
+  /** 这一集的标题（接口给的 arc.title 是完整标题，这里是合集里的短名） */
+  title: string = '';
+  cover: string = '';
+  /** 时长（秒） */
+  duration: number = 0;
+  /** 播放量文案（arc.stat.view 格式化，接口没给就留空） */
+  viewText: string = '';
+}
+
+/**
+ * 视频合集（V2.1.6）。
+ *
+ * 只有稿件属于某个合集时 view 接口才返回 `ugc_season`；合集外的散稿拿不到这个对象，
+ * 播放页据此决定要不要显示「合集」版块。多节（sections）合并成一条平铺列表，
+ * 播放页只关心「按顺序看到第几集」。
+ */
+export class VideoSeason {
+  id: number = 0;
+  title: string = '';
+  /** 总集数（接口 ep_count，缺失时用 episodes.length） */
+  total: number = 0;
+  episodes: Array<SeasonEpisode> = [];
+
+  /** 当前 bvid 在合集里的下标（0 起，找不到返回 -1） */
+  indexOf(bvid: string): number {
+    for (let i = 0; i < this.episodes.length; i++) {
+      if (this.episodes[i].bvid === bvid) {
+        return i;
+      }
+    }
+    return -1;
+  }
 }
 
 /** 打开视频播放页的路由参数（pushPathByName('video', param)） */
@@ -469,4 +543,53 @@ export class LibraryItem {
 
 export function emptyLibraryItem(): LibraryItem {
   return new LibraryItem();
+}
+
+/** 打开收藏夹二级页的路由参数（pushPathByName('favFolder', param)） */
+export class FavFolderOpenParam {
+  id: number = 0;
+  title: string = '';
+  /** 夹内视频数：二级页加载完成前先用它显示，避免标题栏闪「0」 */
+  count: number = 0;
+
+  constructor(id: number, title: string, count: number = 0) {
+    this.id = id;
+    this.title = title;
+    this.count = count;
+  }
+}
+
+/** 关注 / 粉丝列表里的一个用户（V2.1.8） */
+export class RelationUser {
+  mid: number = 0;
+  name: string = '';
+  face: string = '';
+  sign: string = '';
+  /** 我是否已关注（attribute 2/6/128 都算已关注） */
+  followed: boolean = false;
+  /** 认证信息文案（大 V / 机构认证），空串不显示 */
+  official: string = '';
+  /** 粉丝数（接口没给就是 0，不显示） */
+  follower: number = 0;
+}
+
+/** 关注 / 粉丝一页 */
+export class RelationPage {
+  items: Array<RelationUser> = [];
+  total: number = 0;
+  page: number = 1;
+  hasMore: boolean = false;
+}
+
+/** 打开关注页的路由参数（pushPathByName('relation', param)） */
+export class RelationOpenParam {
+  /** 'following' = 关注，'fans' = 粉丝 */
+  kind: string = 'following';
+  /** 看谁的关注 / 粉丝列表（0 表示看自己） */
+  mid: number = 0;
+
+  constructor(kind: string, mid: number = 0) {
+    this.kind = kind;
+    this.mid = mid;
+  }
 }

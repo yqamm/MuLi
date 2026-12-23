@@ -1,6 +1,7 @@
 import { http } from '@kit.NetworkKit';
 import { preferences } from '@kit.ArkData';
 import { common, Want } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
 
 /**
  * bilibili HTTP 网关。
@@ -580,12 +581,28 @@ class BiliCookie {
   }
 }
 
+/**
+ * multipart 上传里的一个文件段。
+ *
+ * b 站的图片上传（/x/dynamic/feed/draw/upload_bfs）只收 multipart/form-data，
+ * 而鸿蒙 http 栈的 extraData 能直接收 ArrayBuffer，所以这里自己拼包体：
+ * 头（普通字段 + 文件头）+ 文件字节 + 尾，三段拼成一个 ArrayBuffer 发出去。
+ */
+export class MultipartFile {
+  field: string = 'file_up';
+  filename: string = 'image.jpg';
+  mime: string = 'image/jpeg';
+  data: ArrayBuffer = new ArrayBuffer(0);
+}
+
 export class BiliHttp {
   static readonly UA: string =
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
   static readonly API_HOST: string = 'api.bilibili.com';
   static readonly PASSPORT_HOST: string = 'passport.bilibili.com';
   static readonly LIVE_HOST: string = 'api.live.bilibili.com';
+  /** headers() 的 origin 特殊值：表示这个请求不发 Origin 头（V2.2.1 动态点赞用） */
+  static readonly NO_ORIGIN: string = '__no_origin__';
 
   /**
    * 从 referer 推导 Origin。
@@ -607,9 +624,17 @@ export class BiliHttp {
     const headers: Record<string, string> = {
       'User-Agent': BiliHttp.UA,
       'Referer': referer,
-      'Origin': origin.length > 0 ? origin : BiliHttp.originOf(referer),
       'Accept': 'application/json, text/plain, */*'
     };
+    // NO_ORIGIN 哨兵：少数写接口（动态点赞 /dyn/thumb）带 Origin 反而被判 -400
+    // 「参数错误」——PiliNara（dio）从不发 Origin，照它为准支持「不发」。
+    if (origin === BiliHttp.NO_ORIGIN) {
+      // 不设置 Origin
+    } else if (origin.length > 0) {
+      headers['Origin'] = origin;
+    } else {
+      headers['Origin'] = BiliHttp.originOf(referer);
+    }
     if (withCookie) {
       headers['Cookie'] = BiliCookie.header();
     }
@@ -687,7 +712,8 @@ export class BiliHttp {
    */
   static async postForm(host: string, path: string, form: Record<string, string>,
     referer: string = 'https://www.bilibili.com/',
-    query: Record<string, string> = {}): Promise<Record<string, Object>> {
+    query: Record<string, string> = {},
+    origin: string = ''): Promise<Record<string, Object>> {
     const keys: Array<string> = Object.keys(form);
     let body: string = '';
     for (let i = 0; i < keys.length; i++) {
@@ -707,7 +733,7 @@ export class BiliHttp {
     const url: string = queryText.length > 0
       ? `https://${host}${path}?${queryText}`
       : `https://${host}${path}`;
-    const headers: Record<string, string> = BiliHttp.headers(referer, true);
+    const headers: Record<string, string> = BiliHttp.headers(referer, true, origin);
     headers['Content-Type'] = 'application/x-www-form-urlencoded';
     const request: http.HttpRequest = http.createHttp();
     try {
@@ -726,8 +752,56 @@ export class BiliHttp {
     }
   }
 
-  private static parse(result: Object | string): Record<string, Object> {
-    if (typeof result === 'string') {
+  /**
+   * multipart/form-data 上传（图片上传专用）。
+   *
+   * 头 / 文件 / 尾按 UTF-8 转成字节后拼成一个 ArrayBuffer；
+   * 字段值统一按字符串写，不处理文件名里的非 ASCII（调用方传固定文件名即可）。
+   */
+  static async postMultipart(host: string, path: string, fields: Record<string, string>,
+    file: MultipartFile, referer: string = 'https://www.bilibili.com/'): Promise<Record<string, Object>> {
+    const boundary: string = `----MuLiBoundary${Date.now()}${Math.floor(Math.random() * 1000000)}`;
+    let head: string = '';
+    const keys: Array<string> = Object.keys(fields);
+    for (let i = 0; i < keys.length; i++) {
+      head += `--${boundary}\r\n`;
+      head += `Content-Disposition: form-data; name="${keys[i]}"\r\n\r\n`;
+      head += `${fields[keys[i]]}\r\n`;
+    }
+    head += `--${boundary}\r\n`;
+    head += `Content-Disposition: form-data; name="${file.field}"; filename="${file.filename}"\r\n`;
+    head += `Content-Type: ${file.mime}\r\n\r\n`;
+    const tail: string = `\r\n--${boundary}--\r\n`;
+
+    const encoder: util.TextEncoder = new util.TextEncoder();
+    const headBytes: Uint8Array = encoder.encodeInto(head);
+    const tailBytes: Uint8Array = encoder.encodeInto(tail);
+    const fileBytes: Uint8Array = new Uint8Array(file.data);
+    const body: Uint8Array = new Uint8Array(headBytes.length + fileBytes.length + tailBytes.length);
+    body.set(headBytes, 0);
+    body.set(fileBytes, headBytes.length);
+    body.set(tailBytes, headBytes.length + fileBytes.length);
+
+    const headers: Record<string, string> = BiliHttp.headers(referer, true);
+    headers['Content-Type'] = `multipart/form-data; boundary=${boundary}`;
+    const request: http.HttpRequest = http.createHttp();
+    try {
+      const response: http.HttpResponse = await request.request(`https://${host}${path}`, {
+        method: http.RequestMethod.POST,
+        header: headers,
+        extraData: body.buffer as ArrayBuffer,
+        connectTimeout: 15000,
+        readTimeout: 60000,
+        expectDataType: http.HttpDataType.STRING
+      });
+      BiliCookie.capture(response);
+      return BiliHttp.parse(response.result);
+    } finally {
+      request.destroy();
+    }
+  }
+
+  private static parse(result: Object | string): Record<string, Object> {    if (typeof result === 'string') {
       const text: string = (result as string).trim();
       try {
         return JSON.parse(text) as Record<string, Object>;
