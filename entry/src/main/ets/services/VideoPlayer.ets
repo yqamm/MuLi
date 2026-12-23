@@ -500,11 +500,16 @@ export class VideoPlayer {
       }
       if (infoType === media.BufferingInfoType.BUFFERING_START) {
         this.setBuffering(true);
+        // V2.2.4：缓冲开始后撤销所有待续播任务，避免延迟回调把音轨重新拉起来
+        this.clearAudioResume();
+        this.audioResumeRetry = 0;
         this.pauseAudio();
         console.info(`${TAG}[${this.instId}] buffering start pos=${player.currentTime}`);
       } else if (infoType === media.BufferingInfoType.BUFFERING_END) {
         console.info(`${TAG}[${this.instId}] buffering end value=${value}`);
         this.setBuffering(false);
+        // V2.2.4：画面缓冲结束、位置恢复前进后，按闸门条件重新起播音轨（仍要求视频在前进）
+        this.maybeStartAudio();
       }
     });
     player.on('timeUpdate', (positionMs: number) => {
@@ -543,7 +548,8 @@ export class VideoPlayer {
        * 留给播放器自己追，也让用户几乎听不出校正。
        */
       const audio: media.AVPlayer | undefined = this.audioPlayer;
-      if (audio !== undefined && this.audioPrepared && audio.state === 'playing') {
+      if (audio !== undefined && this.audioPrepared && audio.state === 'playing' &&
+        !this.bufferingActive && !this.freezeHeld) {
         if (now >= this.audioAlignHoldUntil && now - this.audioSyncedAt > AUDIO_ALIGN_INTERVAL_MS) {
           this.audioSyncedAt = now;
           const diff: number = Math.abs(audio.currentTime - positionMs);
@@ -823,6 +829,10 @@ export class VideoPlayer {
     if (audio === undefined || !this.audioPrepared || this.released) {
       return;
     }
+    // V2.2.4：缓冲期间不直接起播（重播 / 回落等路径统一走缓冲闸门）
+    if (this.bufferingActive) {
+      return;
+    }
     // 全球只允许一条音轨出声：任何孤儿音轨（release 被拒、异步分支遗留）在这一刻被摁停
     VideoPlayer.silenceOtherAudio(audio);
     this.audioSyncedAt = Date.now();
@@ -840,6 +850,10 @@ export class VideoPlayer {
       return;
     }
     if (audio.state === 'playing') {
+      return;
+    }
+    // V2.2.4：画面正在缓冲时绝不能起声音 —— 否则音频变成独立于画面继续走的「抢跑」
+    if (this.bufferingActive) {
       return;
     }
     console.info(`${TAG}[${this.instId}] start audio now: state=${audio.state} pos=${audio.currentTime}`);
@@ -865,6 +879,9 @@ export class VideoPlayer {
       return;
     }
     if (this.audioPlayer === undefined || !this.audioPrepared) {
+      return;
+    }
+    if (this.bufferingActive) {
       return;
     }
     this.audioGateOpen = true;
@@ -900,7 +917,7 @@ export class VideoPlayer {
       if (audio.state === 'playing') {
         return;
       }
-      if (this.freezeHeld || !this.audioGateOpen || !this.videoAdvancing(Date.now())) {
+      if (this.freezeHeld || this.bufferingActive || !this.audioGateOpen || !this.videoAdvancing(Date.now())) {
         return;
       }
       this.startAudioNow();
@@ -935,9 +952,8 @@ export class VideoPlayer {
       this.armAudioGate();
       return;
     }
-    // V2.2.2 补充：首帧送到 ≠ 画面在前進。视频轨缓冲 / 解码跟不上时先不出声，
-    // 等下一次「位置变化」的 timeUpdate 进来再起播，避免音频抢跑后又被对齐拽回起点。
-    if (this.freezeHeld || !this.videoAdvancing(Date.now())) {
+    // V2.2.4：缓冲 / 停帧期间不起播；等 BUFFERING_END 或画面恢复前进后的 timeUpdate 再来
+    if (this.bufferingActive || this.freezeHeld || !this.videoAdvancing(Date.now())) {
       return;
     }
     console.info(`${TAG}[${this.instId}] audio play: gate=${this.audioGateOpen} rendered=${this.videoRendering}`);

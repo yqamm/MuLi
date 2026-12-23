@@ -1,13 +1,11 @@
 /**
  * 视频空降助手（SponsorBlock）服务。
  *
- * 数据源：BilibiliSponsorBlock（https://github.com/hanydd/BilibiliSponsorBlock），
- * 与 PiliNara 接的是同一套社区数据库 —— 用户标记的「空降时间点 / 恰饭片段 /
- * 三连提醒」等片段，播放器按配置自动跳过或仅提示。
+ * 数据源：BilibiliSponsorBlock 社区（原 hanydd/BilibiliSponsorBlock 已于 2026-12-04 停止维护并关停服务端）。
+ * V2.2.4 起改接社区续作「我将如闪电般空降」的公共 API（bsb.prts.cc），接口协议不变。
  *
- * API 文档：https://github.com/hanydd/BilibiliSponsorBlock/wiki/API
- * 查询：GET https://www.bsbsb.top/api/skipSegments?videoID={bvid}&cid={cid}
- * 上报：GET https://www.bsbsb.top/api/viewedVideoSponsorTime?UUID={uuid}
+ * 查询：GET https://bsb.prts.cc/api/skipSegments?videoID={bvid}&cid={cid}
+ * 上报：GET https://bsb.prts.cc/api/viewedVideoSponsorTime?UUID={uuid}
  * （上报只带 uuid、无响应体，用 GET 而不是 POST —— PiliNara 同款行为。）
  */
 
@@ -132,8 +130,8 @@ export class SponsorSegment {
 }
 
 export class SponsorBlockService {
-  /** BilibiliSponsorBlock 公共服务器（与 PiliNara 默认值一致） */
-  static readonly DEFAULT_SERVER: string = 'https://www.bsbsb.top';
+  /** SponsorBlock 社区公共服务器（V2.2.4：原 bsbsb.top 已停止维护，改用社区续作 bsb.prts.cc） */
+  static readonly DEFAULT_SERVER: string = 'https://bsb.prts.cc';
 
   /**
    * 拉取一个视频的空降片段。

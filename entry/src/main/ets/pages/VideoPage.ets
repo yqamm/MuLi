@@ -3577,10 +3577,23 @@ export struct VideoPage {
     this.danmakuTimer = -1;
   }
 
-  /** 弹幕时钟：播放中按墙钟外推，暂停时停住；拖动进度条由界面直接改锚点 */
+  /** 当前生效的播放倍率：弹幕位移必须按同一速率外推，否则长按加速时弹幕会被进度回调反复拽跳 */
+  private danmakuPlaybackRate(): number {
+    const rate: number = this.player.getSpeed();
+    return rate > 0 ? rate : 1;
+  }
+
+  /** 把弹幕时钟按当前倍率结算到此刻，再作为新的锚点（切换倍速前后各调一次，保持位置连续） */
+  private danmakuAnchor(): void {
+    this.danmakuClockPos = this.danmakuNow();
+    this.danmakuClockAt = Date.now();
+  }
+
+  /** 弹幕时钟：播放中按墙钟 × 当前倍率外推，暂停时停住；拖动进度条由界面直接改锚点 */
   private danmakuNow(): number {
+    const rate: number = this.danmakuPlaybackRate();
     const base: number = this.danmakuClockPlaying
-      ? this.danmakuClockPos + Math.max(0, Date.now() - this.danmakuClockAt)
+      ? this.danmakuClockPos + Math.max(0, Date.now() - this.danmakuClockAt) * rate
       : this.danmakuClockPos;
     if (this.durationMs > 0) {
       return Math.min(base, this.durationMs);
@@ -5745,6 +5758,8 @@ export struct VideoPage {
       return;
     }
     if (!this.holdSpeedActive) {
+      // V2.2.4：先按旧倍率把弹幕时钟结算到此刻，再切倍率，弹幕位置不会出现跳变
+      this.danmakuAnchor();
       this.holdSpeedActive = true;
       this.player.setSpeed(this.prefs.longPressSpeed);
       this.showHud(`${this.prefs.longPressSpeed.toFixed(2)}x 倍速播放`);
@@ -5753,6 +5768,7 @@ export struct VideoPage {
 
   private onHoldSpeedEnd(): void {
     if (this.holdSpeedActive) {
+      this.danmakuAnchor();
       this.holdSpeedActive = false;
       this.player.setSpeed(1);
     }
