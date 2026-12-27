@@ -2,6 +2,7 @@ import { http } from '@kit.NetworkKit';
 import { preferences } from '@kit.ArkData';
 import { common, Want } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
+import { BiliRequestGate, RequestPriority } from './BiliRequestGate';
 
 /**
  * bilibili HTTP 网关。
@@ -655,6 +656,7 @@ export class BiliHttp {
       ? `https://${host}${path}?${queryText}`
       : `https://${host}${path}`;
     const request: http.HttpRequest = http.createHttp();
+    await BiliRequestGate.acquire();
     try {
       const response: http.HttpResponse = await request.request(url, {
         method: http.RequestMethod.GET,
@@ -664,9 +666,17 @@ export class BiliHttp {
         expectDataType: http.HttpDataType.STRING
       });
       BiliCookie.capture(response);
-      return BiliHttp.parse(response.result);
+      const parsed: Record<string, Object> = BiliHttp.parse(response.result);
+      const code: number = J.num(parsed, 'code');
+      if (BiliRequestGate.isRiskCode(code)) {
+        BiliRequestGate.noteRisk(code);
+      } else {
+        BiliRequestGate.noteSuccess();
+      }
+      return parsed;
     } finally {
       request.destroy();
+      BiliRequestGate.release();
     }
   }
 
@@ -689,6 +699,7 @@ export class BiliHttp {
       ? `https://${host}${path}?${queryText}`
       : `https://${host}${path}`;
     const request: http.HttpRequest = http.createHttp();
+    await BiliRequestGate.acquire();
     try {
       const response: http.HttpResponse = await request.request(url, {
         method: http.RequestMethod.GET,
@@ -701,6 +712,36 @@ export class BiliHttp {
       return typeof response.result === 'string' ? response.result as string : '';
     } finally {
       request.destroy();
+      BiliRequestGate.release();
+    }
+  }
+
+  /**
+   * 取一个完整 URL 的原始文本（字幕 json 等直链，不在 api.bilibili.com 上）。
+   * 同样走请求门控；失败返回空串而不是抛（字幕属于装饰，不该影响播放）。
+   */
+  static async getUrlText(url: string,
+    referer: string = 'https://www.bilibili.com/'): Promise<string> {
+    if (url.length === 0) {
+      return '';
+    }
+    const request: http.HttpRequest = http.createHttp();
+    await BiliRequestGate.acquire();
+    try {
+      const response: http.HttpResponse = await request.request(url, {
+        method: http.RequestMethod.GET,
+        header: BiliHttp.headers(referer, true),
+        connectTimeout: 10000,
+        readTimeout: 15000,
+        expectDataType: http.HttpDataType.STRING
+      });
+      return typeof response.result === 'string' ? response.result as string : '';
+    } catch (err) {
+      console.warn(`${TAG} getUrlText failed: ${String(err)}`);
+      return '';
+    } finally {
+      request.destroy();
+      BiliRequestGate.release();
     }
   }
 
@@ -736,6 +777,7 @@ export class BiliHttp {
     const headers: Record<string, string> = BiliHttp.headers(referer, true, origin);
     headers['Content-Type'] = 'application/x-www-form-urlencoded';
     const request: http.HttpRequest = http.createHttp();
+    await BiliRequestGate.acquire();
     try {
       const response: http.HttpResponse = await request.request(url, {
         method: http.RequestMethod.POST,
@@ -746,9 +788,17 @@ export class BiliHttp {
         expectDataType: http.HttpDataType.STRING
       });
       BiliCookie.capture(response);
-      return BiliHttp.parse(response.result);
+      const parsed: Record<string, Object> = BiliHttp.parse(response.result);
+      const code: number = J.num(parsed, 'code');
+      if (BiliRequestGate.isRiskCode(code)) {
+        BiliRequestGate.noteRisk(code);
+      } else {
+        BiliRequestGate.noteSuccess();
+      }
+      return parsed;
     } finally {
       request.destroy();
+      BiliRequestGate.release();
     }
   }
 
@@ -785,6 +835,7 @@ export class BiliHttp {
     const headers: Record<string, string> = BiliHttp.headers(referer, true);
     headers['Content-Type'] = `multipart/form-data; boundary=${boundary}`;
     const request: http.HttpRequest = http.createHttp();
+    await BiliRequestGate.acquire();
     try {
       const response: http.HttpResponse = await request.request(`https://${host}${path}`, {
         method: http.RequestMethod.POST,
@@ -795,9 +846,17 @@ export class BiliHttp {
         expectDataType: http.HttpDataType.STRING
       });
       BiliCookie.capture(response);
-      return BiliHttp.parse(response.result);
+      const parsed: Record<string, Object> = BiliHttp.parse(response.result);
+      const code: number = J.num(parsed, 'code');
+      if (BiliRequestGate.isRiskCode(code)) {
+        BiliRequestGate.noteRisk(code);
+      } else {
+        BiliRequestGate.noteSuccess();
+      }
+      return parsed;
     } finally {
       request.destroy();
+      BiliRequestGate.release();
     }
   }
 

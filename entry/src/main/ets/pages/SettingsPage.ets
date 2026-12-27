@@ -6,6 +6,7 @@ import { CARD_RADIUS, PAGE_PADDING } from '../common/DesignSpec';
 /** 一级总览卡片与二级页的路由名（细则页共用 SettingsDetailPage，按 section 区分） */
 const ROUTE_APPEARANCE: string = 'settings_appearance';
 const ROUTE_PLAYER: string = 'settings_player';
+const ROUTE_AUDIO: string = 'settings_audio';
 const ROUTE_SECTIONS: string = 'settings_sections';
 const ROUTE_ACCESSIBILITY: string = 'settings_accessibility';
 
@@ -89,13 +90,16 @@ export struct SettingsPage {
             '底部隐藏、默认启动页、UP 主过长名称、播放区顶部沉浸与增量颜色', ROUTE_APPEARANCE)
 
           this.entryCard($r('sys.symbol.play_circle'), '播放设置',
-            '播放质量、播放行为、推荐视频数量与弹幕过滤词', ROUTE_PLAYER)
+            '播放质量、播放行为、推荐视频数量、过滤词与评论过滤', ROUTE_PLAYER)
+
+          this.entryCard($r('sys.symbol.music'), '音频设置',
+            '解码方式、首选编码、同步模式、音量与缓冲', ROUTE_AUDIO)
 
           this.entryCard($r('sys.symbol.list_bullet'), '版块设置',
             '推荐版块、动态版块、播放页 · List 分区与首页分区勾选', ROUTE_SECTIONS)
 
           this.entryCard($r('sys.symbol.hand_thumbsup'), '辅助功能',
-            '空降助手、视频推荐流来源', ROUTE_ACCESSIBILITY)
+            '空降助手、视频推荐流来源与黑名单管理', ROUTE_ACCESSIBILITY)
         }
         .width('100%')
         .padding({ left: PAGE_PADDING, right: PAGE_PADDING })

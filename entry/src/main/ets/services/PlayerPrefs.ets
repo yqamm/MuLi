@@ -54,6 +54,32 @@ export class PlayerPrefs {
   static readonly PORTRAIT_PLAY_MODE_VALUES: Array<number> = [0, 1, 2, 3];
   /** 全屏模式锁定图标位置（V2.2.3 补充）：0 左侧 / 1 右侧，默认左侧 */
   static readonly LOCK_POS_LABELS: Array<string> = ['左侧', '右侧'];
+  /** 直播默认画质档位（P2-2）：对应直播取流的 qn */
+  static readonly LIVE_QUALITIES: Array<number> = [0, 80, 150, 400, 10000, 20000];
+  static readonly LIVE_QUALITY_LABELS: Array<string> = ['自动', '流畅', '高清', '超清', '蓝光', '原画'];
+  /** 音频设置选项（P2-3） */
+  static readonly DECODE_LABELS: Array<string> = ['自动', '硬解优先', '软解优先'];
+  static readonly CODEC_LABELS: Array<string> = ['自动（AVC 优先）', 'AVC (H.264)', 'HEVC (H.265)'];
+  static readonly SYNC_LABELS: Array<string> = ['音画同步', '音频主时钟', '视频主时钟'];
+  /** 空降助手分类跳过类型（P1-5，对齐 PiliNara SkipType） */
+  static readonly SB_MODE_KEYS: Array<string> = ['always', 'once', 'manual', 'show', 'off'];
+  static readonly SB_MODE_LABELS: Array<string> = ['总是跳过', '跳过一次', '手动跳过', '仅显示', '禁用'];
+
+  /** qn → 展示名（自动按实际请求档位显示） */
+  static qualityName(qn: number): string {
+    switch (qn) {
+      case 80:
+        return '1080P';
+      case 64:
+        return '720P';
+      case 32:
+        return '480P';
+      case 16:
+        return '360P';
+      default:
+        return qn > 0 ? `${qn}` : '自动';
+    }
+  }
 
   quality: number = 0;
   /** 终端继续播放：上次播放到的位置按 bvid 记录，下次进入自动续播 */
@@ -67,6 +93,8 @@ export class PlayerPrefs {
   /** 全屏模式锁定图标位置：0 左侧 / 1 右侧（V2.2.3 补充） */
   lockPos: number = 0;
   danmakuOn: boolean = true;
+  /** 显示 CC 字幕（P0-3）：自动选择中文轨并跟随进度绘制 */
+  subtitleOn: boolean = true;
   danmakuArea: number = 1;
   danmakuOpacity: number = 1;
   danmakuSize: number = PlayerPrefs.DANMAKU_SIZE_DEFAULT;
@@ -77,6 +105,42 @@ export class PlayerPrefs {
   filterDanmaku: string = '';
   /** 空降助手启用分类（V2.2.1）：逗号分隔的 category 串，默认三大主流类全开 */
   sbCategories: string = 'sponsor,selfpromo,interaction';
+  /** 空降助手每类跳过类型（P1-5）：形如 "sponsor:always,selfpromo:off"，缺省回落到 sbCategories */
+  sbModes: string = '';
+  /** 空降助手服务器地址（P1-5） */
+  sbServer: string = 'https://bsb.prts.cc';
+  /** 空降助手用户 ID：上报统计用，首次自动生成 32 位十六进制 */
+  sbUserId: string = '';
+  /** 空降助手最短片段时长（秒）：短于该值的片段忽略，默认 0 */
+  sbLimit: number = 0;
+  sbToast: boolean = true;
+  sbSkipWhenSeek: boolean = true;
+  sbTrack: boolean = true;
+  /** 画质设置（P2-2） */
+  wifiQuality: number = 0;
+  cellQuality: number = 0;
+  liveQuality: number = 0;
+  noLogin1080: boolean = true;
+  autoDownQuality: boolean = true;
+  smoothMode: boolean = false;
+  /** B 站定向流量支持：自动启用（UI 只读展示） */
+  biliTraffic: boolean = true;
+  /** 音频设置（P2-3） */
+  audioDecodeMode: number = 0;
+  audioPreferCodecs: number = 0;
+  audioSyncMode: number = 0;
+  audioMaxVolume: number = 100;
+  audioLoudnorm: boolean = false;
+  audioBufferSec: number = 30;
+  audioBufferMaxMb: number = 0;
+  /** 评论过滤（P1-7） */
+  commentFilterOn: boolean = false;
+  /** 0 小杯 / 1 标准（默认）/ 2 杀戮 / 3 只屏蔽 @ */
+  commentFilterTier: number = 1;
+  /** 0 只滤楼中楼 / 1 整楼隐藏 / 2 不管楼中楼 */
+  commentFilterSub: number = 0;
+  commentFilterWords: string = '';
+  commentFilterNames: string = '';
 
   static async load(context: common.UIAbilityContext): Promise<PlayerPrefs> {
     const result: PlayerPrefs = new PlayerPrefs();
@@ -91,6 +155,7 @@ export class PlayerPrefs {
       result.portraitPlayMode = store.getSync('portrait_play_mode', 1) as number;
       result.lockPos = store.getSync('lock_pos', 0) as number;
       result.danmakuOn = store.getSync('danmaku_on', true) as boolean;
+      result.subtitleOn = store.getSync('subtitle_on', true) as boolean;
       result.danmakuArea = store.getSync('danmaku_area', 1) as number;
       result.danmakuOpacity = store.getSync('danmaku_opacity', 1) as number;
       result.danmakuSize = PlayerPrefs.snapSize(store.getSync('danmaku_size', PlayerPrefs.DANMAKU_SIZE_DEFAULT) as number);
@@ -98,6 +163,37 @@ export class PlayerPrefs {
       result.filterRecommend = store.getSync('filter_recommend', '') as string;
       result.filterDanmaku = store.getSync('filter_danmaku', '') as string;
       result.sbCategories = store.getSync('sb_categories', 'sponsor,selfpromo,interaction') as string;
+      result.sbModes = store.getSync('sb_modes', '') as string;
+      result.sbServer = store.getSync('sb_server', 'https://bsb.prts.cc') as string;
+      result.sbUserId = store.getSync('sb_user_id', '') as string;
+      result.sbLimit = store.getSync('sb_limit', 0) as number;
+      result.sbToast = store.getSync('sb_toast', true) as boolean;
+      result.sbSkipWhenSeek = store.getSync('sb_skip_when_seek', true) as boolean;
+      result.sbTrack = store.getSync('sb_track', true) as boolean;
+      result.wifiQuality = store.getSync('wifi_quality', 0) as number;
+      result.cellQuality = store.getSync('cell_quality', 0) as number;
+      result.liveQuality = store.getSync('live_quality', 0) as number;
+      result.noLogin1080 = store.getSync('no_login_1080', true) as boolean;
+      result.autoDownQuality = store.getSync('auto_down_quality', true) as boolean;
+      result.smoothMode = store.getSync('smooth_mode', false) as boolean;
+      result.biliTraffic = true;
+      result.audioDecodeMode = store.getSync('audio_decode_mode', 0) as number;
+      result.audioPreferCodecs = store.getSync('audio_prefer_codecs', 0) as number;
+      result.audioSyncMode = store.getSync('audio_sync_mode', 0) as number;
+      result.audioMaxVolume = store.getSync('audio_max_volume', 100) as number;
+      result.audioLoudnorm = store.getSync('audio_loudnorm', false) as boolean;
+      result.audioBufferSec = store.getSync('audio_buffer_sec', 30) as number;
+      result.audioBufferMaxMb = store.getSync('audio_buffer_max_mb', 0) as number;
+      result.commentFilterOn = store.getSync('comment_filter_on', false) as boolean;
+      result.commentFilterTier = store.getSync('comment_filter_tier', 1) as number;
+      result.commentFilterSub = store.getSync('comment_filter_sub', 0) as number;
+      result.commentFilterWords = store.getSync('comment_filter_words', '') as string;
+      result.commentFilterNames = store.getSync('comment_filter_names', '') as string;
+      if (result.sbUserId.length === 0) {
+        result.sbUserId = PlayerPrefs.newSbUserId();
+        store.putSync('sb_user_id', result.sbUserId);
+        await store.flush();
+      }
     } catch (err) {
       console.warn(`MuLiPrefs load failed: ${String(err)}`);
     }
@@ -137,6 +233,8 @@ export class PlayerPrefs {
         return 'lock_pos';
       case 'danmakuOn':
         return 'danmaku_on';
+      case 'subtitleOn':
+        return 'subtitle_on';
       case 'danmakuArea':
         return 'danmaku_area';
       case 'danmakuOpacity':
@@ -151,6 +249,56 @@ export class PlayerPrefs {
         return 'filter_danmaku';
       case 'sbCategories':
         return 'sb_categories';
+      case 'sbModes':
+        return 'sb_modes';
+      case 'sbServer':
+        return 'sb_server';
+      case 'sbUserId':
+        return 'sb_user_id';
+      case 'sbLimit':
+        return 'sb_limit';
+      case 'sbToast':
+        return 'sb_toast';
+      case 'sbSkipWhenSeek':
+        return 'sb_skip_when_seek';
+      case 'sbTrack':
+        return 'sb_track';
+      case 'wifiQuality':
+        return 'wifi_quality';
+      case 'cellQuality':
+        return 'cell_quality';
+      case 'liveQuality':
+        return 'live_quality';
+      case 'noLogin1080':
+        return 'no_login_1080';
+      case 'autoDownQuality':
+        return 'auto_down_quality';
+      case 'smoothMode':
+        return 'smooth_mode';
+      case 'audioDecodeMode':
+        return 'audio_decode_mode';
+      case 'audioPreferCodecs':
+        return 'audio_prefer_codecs';
+      case 'audioSyncMode':
+        return 'audio_sync_mode';
+      case 'audioMaxVolume':
+        return 'audio_max_volume';
+      case 'audioLoudnorm':
+        return 'audio_loudnorm';
+      case 'audioBufferSec':
+        return 'audio_buffer_sec';
+      case 'audioBufferMaxMb':
+        return 'audio_buffer_max_mb';
+      case 'commentFilterOn':
+        return 'comment_filter_on';
+      case 'commentFilterTier':
+        return 'comment_filter_tier';
+      case 'commentFilterSub':
+        return 'comment_filter_sub';
+      case 'commentFilterWords':
+        return 'comment_filter_words';
+      case 'commentFilterNames':
+        return 'comment_filter_names';
       default:
         return key;
     }
@@ -215,6 +363,52 @@ export class PlayerPrefs {
       }
     }
     return out;
+  }
+
+  /** 生成空降助手用户 ID（32 位十六进制，对齐 PiliNara 的 Digest(16 随机字节)） */
+  static newSbUserId(): string {
+    const chars: string = '0123456789abcdef';
+    let out: string = '';
+    for (let i = 0; i < 32; i++) {
+      out += chars.charAt(Math.floor(Math.random() * 16));
+    }
+    return out;
+  }
+
+  /**
+   * 取某分类的跳过类型（P1-5）。
+   * 优先读 sbModes 的 "cat:mode" 映射；没有映射时回落到旧的 sbCategories（命中 = always，否则 off）。
+   */
+  static sbMode(modes: string, categories: string, category: string): string {
+    const parts: Array<string> = modes.split(',');
+    for (let i = 0; i < parts.length; i++) {
+      const pair: Array<string> = parts[i].trim().split(':');
+      if (pair.length === 2 && pair[0].trim() === category) {
+        const mode: string = pair[1].trim();
+        if (PlayerPrefs.SB_MODE_KEYS.indexOf(mode) >= 0) {
+          return mode;
+        }
+      }
+    }
+    return PlayerPrefs.sbCategoryList(categories).indexOf(category) >= 0 ? 'always' : 'off';
+  }
+
+  /** 写某分类的跳过类型（P1-5）：更新 sbModes 映射，并把非 off 的分类同步进 sbCategories */
+  static sbModesSet(modes: string, categories: string, category: string, mode: string): string {
+    const map: Map<string, string> = new Map<string, string>();
+    const parts: Array<string> = modes.split(',');
+    for (let i = 0; i < parts.length; i++) {
+      const pair: Array<string> = parts[i].trim().split(':');
+      if (pair.length === 2 && pair[0].trim().length > 0) {
+        map.set(pair[0].trim(), pair[1].trim());
+      }
+    }
+    map.set(category, mode);
+    const out: Array<string> = [];
+    map.forEach((value: string, key: string) => {
+      out.push(`${key}:${value}`);
+    });
+    return out.join(',');
   }
 
   /** 进度按 bvid 存储：key 形如 progress_BV1xx，仅断点续播开启时读写 */

@@ -94,8 +94,15 @@ export struct SettingsDetailPage {
   @StorageLink(AppPrefs.KEY_SB_ENABLED) sbEnabled: boolean = false;
   /** 视频自动播放（V2.2.3）：与播放页设置面板、竖屏模式设置面板共用同一开关 */
   @StorageLink(AppPrefs.KEY_AUTO_PLAY) autoPlay: boolean = false;
-  /** 空降助手配置展开态（V2.2.1）：点「去配置」展开分类开关卡 */
+  /** 空降助手配置展开态（V2.2.1）：点「去配置」展开分类开关卡（V2.2.4 起改为跳转独立页） */
   @State sbConfigOpen: boolean = false;
+  /** 画质与解码偏好（V2.2.4 补充 P2-2），与 PlayerPrefs 同步 */
+  @State wifiQuality: number = 0;
+  @State cellQuality: number = 0;
+  @State liveQuality: number = 0;
+  @State noLogin1080: boolean = true;
+  @State autoDownQuality: boolean = true;
+  @State smoothMode: boolean = false;
   /** 空降助手启用分类（V2.2.1）：逗号分隔串，镜像 PlayerPrefs.sbCategories */
   @State sbCategories: string = 'sponsor,selfpromo,interaction';
   /** 视频推荐流来源（V2.2.1）：0 = 手机端，1 = Web端 */
@@ -130,14 +137,21 @@ export struct SettingsDetailPage {
       this.filterRecommend = prefs.filterRecommend;
       this.filterDanmaku = prefs.filterDanmaku;
       this.sbCategories = prefs.sbCategories;
+      this.wifiQuality = prefs.wifiQuality;
+      this.cellQuality = prefs.cellQuality;
+      this.liveQuality = prefs.liveQuality;
+      this.noLogin1080 = prefs.noLogin1080;
+      this.autoDownQuality = prefs.autoDownQuality;
+      this.smoothMode = prefs.smoothMode;
     }).catch(() => {
       // 读取失败按默认档位渲染
     });
   }
 
   /** 写播放器偏好：与播放页设置面板同一套字段与磁盘 key */
-  private savePlayer(key: string, value: number | string): void {
-    this.prefs.save(this.context(), key, value);
+  private async savePlayer(key: string, value: number | string | boolean): Promise<void> {
+    await this.prefs.save(this.context(), key, value);
+    AppStorage.setOrCreate('muli_playerPrefsTick', (AppStorage.get<number>('muli_playerPrefsTick') ?? 0) + 1);
   }
 
   /** 空降分类是否已启用（V2.2.1） */
@@ -607,11 +621,234 @@ export struct SettingsDetailPage {
     .width('100%')
   }
 
+  /** 跳转二级设置子页面（V2.2.4 补充 P1-5 / P1-7 / P1-8） */
+  private openRoute(route: string): void {
+    if (this.pathStack === undefined) {
+      this.toast('页面栈未就绪');
+      return;
+    }
+    this.pathStack.pushPathByName(route, '');
+  }
+
+  /** 画质项：按 key 读对应的 @State，保证 Builder 内部是响应式读取 */
+  private qualityValue(key: string): number {
+    if (key === 'wifiQuality') {
+      return this.wifiQuality;
+    }
+    if (key === 'cellQuality') {
+      return this.cellQuality;
+    }
+    return this.liveQuality;
+  }
+
+  private qualityOptions(key: string): Array<string> {
+    return key === 'liveQuality' ? PlayerPrefs.LIVE_QUALITY_LABELS : PlayerPrefs.QUALITY_LABELS;
+  }
+
+  private qualityLabel(key: string): string {
+    const options: Array<string> = this.qualityOptions(key);
+    const index: number = key === 'liveQuality'
+      ? PlayerPrefs.LIVE_QUALITIES.indexOf(this.qualityValue(key))
+      : PlayerPrefs.QUALITIES.indexOf(this.qualityValue(key));
+    return options[Math.max(0, Math.min(options.length - 1, index))];
+  }
+
+  private playerBool(key: string): boolean {
+    if (key === 'noLogin1080') {
+      return this.noLogin1080;
+    }
+    if (key === 'autoDownQuality') {
+      return this.autoDownQuality;
+    }
+    return this.smoothMode;
+  }
+
+  private onPlayerToggle(key: string, value: boolean): void {
+    if (key === 'noLogin1080') {
+      this.noLogin1080 = value;
+      this.prefs.noLogin1080 = value;
+    } else if (key === 'autoDownQuality') {
+      this.autoDownQuality = value;
+      this.prefs.autoDownQuality = value;
+    } else {
+      this.smoothMode = value;
+      this.prefs.smoothMode = value;
+    }
+    this.savePlayer(key, value);
+  }
+
+  /** 画质下拉行（V2.2.4 补充 P2-2）：Wi-Fi / 流量 / 直播默认分辨率 */
+  @Builder
+  qualityMenuRow(title: string, hint: string, key: string, isLast: boolean) {
+    Column() {
+      Row() {
+        Column({ space: 3 }) {
+          Text(title)
+            .fontSize(15)
+            .fontColor($r('app.color.text_primary'))
+          if (hint.length > 0) {
+            Text(hint)
+              .fontSize(11)
+              .fontColor($r('app.color.text_tertiary'))
+              .maxLines(2)
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Text(this.qualityLabel(key))
+          .fontSize(13)
+          .fontColor($r('app.color.text_secondary'))
+          .maxLines(1)
+
+        SymbolGlyph($r('sys.symbol.chevron_down'))
+          .fontSize(13)
+          .fontColor([$r('app.color.text_tertiary')])
+          .margin({ left: 4 })
+      }
+      .width('100%')
+      .constraintSize({ minHeight: ROW_HEIGHT })
+      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+      .alignItems(VerticalAlign.Center)
+      .bindMenu(this.optionMenu(key, this.qualityOptions(key), this.qualityLabel(key)), {
+        placement: Placement.BottomRight
+      })
+
+      this.rowDivider(isLast)
+    }
+    .width('100%')
+  }
+
+  /** 播放器布尔偏好行（V2.2.4 补充 P2-2） */
+  @Builder
+  prefsToggleRow(title: string, hint: string, key: string, isLast: boolean) {
+    Column() {
+      Row() {
+        Column({ space: 3 }) {
+          Text(title)
+            .fontSize(15)
+            .fontColor($r('app.color.text_primary'))
+          if (hint.length > 0) {
+            Text(hint)
+              .fontSize(11)
+              .fontColor($r('app.color.text_tertiary'))
+              .maxLines(2)
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.playerBool(key) })
+          .selectedColor($r('app.color.brand_primary'))
+          .onChange((value: boolean) => {
+            if (value !== this.playerBool(key)) {
+              this.onPlayerToggle(key, value);
+            }
+          })
+      }
+      .width('100%')
+      .constraintSize({ minHeight: ROW_HEIGHT })
+      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+      .alignItems(VerticalAlign.Center)
+
+      this.rowDivider(isLast)
+    }
+    .width('100%')
+  }
+
+  /** 只读信息行（V2.2.4 补充 P2-2：B站定向流量支持） */
+  @Builder
+  infoRow(title: string, hint: string, value: string, isLast: boolean) {
+    Column() {
+      Row({ space: 4 }) {
+        Column({ space: 3 }) {
+          Text(title)
+            .fontSize(15)
+            .fontColor($r('app.color.text_primary'))
+          if (hint.length > 0) {
+            Text(hint)
+              .fontSize(11)
+              .fontColor($r('app.color.text_tertiary'))
+              .maxLines(2)
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Text(value)
+          .fontSize(13)
+          .fontColor($r('app.color.text_secondary'))
+          .maxLines(1)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: ROW_HEIGHT })
+      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+      .alignItems(VerticalAlign.Center)
+
+      this.rowDivider(isLast)
+    }
+    .width('100%')
+  }
+
+  /** 跳转型设置行（V2.2.4 补充 P1-5 / P1-7 / P1-8） */
+  @Builder
+  routeRow(title: string, hint: string, route: string, isLast: boolean) {
+    Column() {
+      Row({ space: 6 }) {
+        Column({ space: 3 }) {
+          Text(title)
+            .fontSize(15)
+            .fontColor($r('app.color.text_primary'))
+          if (hint.length > 0) {
+            Text(hint)
+              .fontSize(11)
+              .fontColor($r('app.color.text_tertiary'))
+              .maxLines(2)
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        SymbolGlyph($r('sys.symbol.chevron_right'))
+          .fontSize(13)
+          .fontColor([$r('app.color.text_tertiary')])
+      }
+      .width('100%')
+      .constraintSize({ minHeight: ROW_HEIGHT })
+      .padding({ left: 14, right: 14, top: 10, bottom: 10 })
+      .alignItems(VerticalAlign.Center)
+      .onClick(() => {
+        this.openRoute(route);
+      })
+
+      this.rowDivider(isLast)
+    }
+    .width('100%')
+  }
+
   private onPick(key: string, index: number): void {
     if (key === 'quality') {
       this.quality = PlayerPrefs.QUALITIES[index];
       this.prefs.quality = this.quality;
       this.savePlayer('quality', this.quality);
+      return;
+    }
+    if (key === 'wifiQuality') {
+      this.wifiQuality = PlayerPrefs.QUALITIES[index];
+      this.prefs.wifiQuality = this.wifiQuality;
+      this.savePlayer('wifiQuality', this.wifiQuality);
+      return;
+    }
+    if (key === 'cellQuality') {
+      this.cellQuality = PlayerPrefs.QUALITIES[index];
+      this.prefs.cellQuality = this.cellQuality;
+      this.savePlayer('cellQuality', this.cellQuality);
+      return;
+    }
+    if (key === 'liveQuality') {
+      this.liveQuality = PlayerPrefs.LIVE_QUALITIES[index];
+      this.prefs.liveQuality = this.liveQuality;
+      this.savePlayer('liveQuality', this.liveQuality);
       return;
     }
     if (key === 'lockPos') {
@@ -744,6 +981,13 @@ export struct SettingsDetailPage {
   playerGroup() {
     Column() {
       this.qualityRow()
+      this.qualityMenuRow('Wi-Fi 默认分辨率', 'Wi-Fi 下播放视频优先请求的清晰度', 'wifiQuality', false)
+      this.qualityMenuRow('流量默认分辨率', '移动网络下播放视频优先请求的清晰度', 'cellQuality', false)
+      this.infoRow('直播默认分辨率', '暂不支持：本版本未内置直播间播放器，偏好暂不生效，后续接入直播播放后启用', '暂不支持', false)
+      this.prefsToggleRow('免登录 1080P', '未登录且未开启大会员时，尝试请求 1080P 试看清晰度', 'noLogin1080', false)
+      this.prefsToggleRow('卡顿自动降低清晰度', '连续卡顿时自动下调一档清晰度并重载播放', 'autoDownQuality', false)
+      this.prefsToggleRow('流畅优先', '优先选择低码率、兼容性更好的编码与清晰度', 'smoothMode', false)
+      this.infoRow('B站定向流量支持', '免流场景自动走 B 站移动端接口，本项目默认启用', '已开启', false)
       this.lockPosRow()
       this.toggleRow('视频自动播放', '开启后，进入视频后自动播放',
         AppPrefs.KEY_AUTO_PLAY, this.autoPlay, false)
@@ -778,7 +1022,8 @@ export struct SettingsDetailPage {
   filterGroup() {
     Column() {
       this.textRow('推荐视频过滤', '关键词以中文逗号「，」隔开，标题命中的视频不再推荐', 'recommend', false)
-      this.textRow('视频弹幕过滤', '关键词以中文逗号「，」隔开，命中的弹幕不会显示', 'danmaku', true)
+      this.textRow('视频弹幕过滤', '关键词以中文逗号「，」隔开，命中的弹幕不会显示', 'danmaku', false)
+      this.routeRow('评论过滤', '屏蔽大肥鱼等品牌词、@ 到人与自定义敏感词的评论', 'settings_comment_filter', true)
     }
     .width('100%')
     .backgroundColor($r('app.color.bg_card'))
@@ -1011,7 +1256,7 @@ export struct SettingsDetailPage {
   @Builder
   sponsorBlockGroup() {
     Column() {
-      this.toggleRow('空降助手', '开启后，播放页自动跳过下方启用类别的空降片段',
+      this.toggleRow('空降助手', '开启后，播放页自动跳过已启用类别的空降片段',
         AppPrefs.KEY_SB_ENABLED, this.sbEnabled, false)
       Row() {
         Text('助手配置')
@@ -1021,7 +1266,7 @@ export struct SettingsDetailPage {
         Text('去配置')
           .fontSize(13)
           .fontColor($r('app.color.brand_primary'))
-        SymbolGlyph($r(this.sbConfigOpen ? 'sys.symbol.chevron_up' : 'sys.symbol.chevron_down'))
+        SymbolGlyph($r('sys.symbol.chevron_right'))
           .fontSize(12)
           .fontColor([$r('app.color.text_tertiary')])
       }
@@ -1030,21 +1275,8 @@ export struct SettingsDetailPage {
       .padding({ left: 14, right: 14 })
       .alignItems(VerticalAlign.Center)
       .onClick(() => {
-        this.sbConfigOpen = !this.sbConfigOpen;
+        this.openRoute('settings_sponsorblock');
       })
-
-      if (this.sbConfigOpen && this.sbEnabled) {
-        Column() {
-          this.sectionLabel('跳过类别')
-          ForEach(SPONSOR_CATEGORIES, (cat: SponsorCategoryOption) => {
-            this.sbCategoryRow(cat)
-          }, (cat: SponsorCategoryOption) => cat.key)
-        }
-        .width('100%')
-        .backgroundColor($r('app.color.bg_field'))
-        .borderRadius(CARD_RADIUS)
-        .margin({ top: 8 })
-      }
     }
     .width('100%')
     .backgroundColor($r('app.color.bg_card'))
@@ -1055,9 +1287,10 @@ export struct SettingsDetailPage {
   @Builder
   recFeedGroup() {
     Column() {
-      this.menuRow('推荐流来源', '两端口推荐结果不同，切换后回到首页自动刷新',
+      this.menuRow('推荐流来源', '三种端口的推荐结果与去重效果不同，切换后回到首页自动刷新',
         AppPrefs.KEY_REC_FEED, AppPrefs.recFeedLabel(this.recFeed),
-        AppPrefs.REC_FEED_LABELS, true)
+        AppPrefs.REC_FEED_LABELS, false)
+      this.routeRow('黑名单管理', '查看已拉黑的用户，并可随时取消拉黑', 'settings_blacklist', true)
     }
     .width('100%')
     .backgroundColor($r('app.color.bg_card'))

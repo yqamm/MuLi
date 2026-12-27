@@ -4,6 +4,7 @@ import { shortCount } from '../common/Format';
 import { AppPrefs } from './AppPrefs';
 import { RecommendProfile } from './RecommendProfile';
 import { SearchBatch, SearchService } from './SearchService';
+import { WbiSign } from './WbiSign';
 
 const TAG = 'MuLiRcmd';
 
@@ -63,23 +64,45 @@ export class RecommendService {
   /** 取一页原始 rcmd 流（不做去重 / 排序，失败时抛出带说明的异常） */
   private static async requestRcmd(freshIdx: number, pageSize: number): Promise<Array<VideoCard>> {
     const query: Record<string, string> = {};
-    query['ps'] = `${pageSize > 0 ? pageSize : 12}`;
-    // V2.2.1 推荐流来源：0 = 手机端（过渡实现：同接口走 fresh_type=3、去 homepage_ver，
-    // 贴近移动端拉流口径以减少与 Web 端档的重复条目），1 = Web端（fresh_type=4 原状）。
-    // 真正的移动端 app 接口需要 appkey 签名通道，后续版本接入。
+    const ps: string = `${pageSize > 0 ? pageSize : 12}`;
+    // V2.2.1 推荐流来源：0 = 手机端（同接口走 fresh_type=3、去 homepage_ver，贴近移动端拉流口径），
+    // 1 = Web端（fresh_type=4 原状），2 = 桌面端（V2.2.4 补：/x/web-interface/wbi/... + V1 参数，
+    // 参考 Pilink 的桌面端首页口径：plat=1、x_num/y_num、pc_wx_install 等）。
     const mobileFeed: number = AppStorage.get<number>(AppPrefs.KEY_REC_FEED) ?? 0;
-    query['fresh_type'] = mobileFeed === 0 ? '3' : '4';
-    query['feed_version'] = 'V8';
-    query['platform'] = 'web';
-    if (mobileFeed !== 0) {
-      query['homepage_ver'] = '1';
+    let path: string = '/x/web-interface/index/top/feed/rcmd';
+    if (mobileFeed === 2) {
+      const desk: Record<string, string> = {
+        'plat': '1',
+        'feed_version': 'V1',
+        'ps': ps,
+        'fresh_idx': `${freshIdx}`,
+        'fresh_type': freshIdx === 0 ? '0' : '4',
+        'x_num': '3',
+        'y_num': '4',
+        'pc_wx_install': '0',
+        'pc_wx_gm_install': '0'
+      };
+      const signed: Record<string, string> = await WbiSign.signQuery(desk);
+      const keys: Array<string> = Object.keys(signed);
+      for (let i = 0; i < keys.length; i++) {
+        query[keys[i]] = signed[keys[i]];
+      }
+      path = '/x/web-interface/wbi/index/top/feed/rcmd';
+    } else {
+      query['ps'] = ps;
+      query['fresh_type'] = mobileFeed === 0 ? '3' : '4';
+      query['feed_version'] = 'V8';
+      query['platform'] = 'web';
+      if (mobileFeed !== 0) {
+        query['homepage_ver'] = '1';
+      }
+      query['fresh_idx'] = `${freshIdx}`;
+      query['fresh_idx_1h'] = `${freshIdx}`;
+      query['brush'] = freshIdx > 1 ? '1' : '0';
     }
-    query['fresh_idx'] = `${freshIdx}`;
-    query['fresh_idx_1h'] = `${freshIdx}`;
-    query['brush'] = freshIdx > 1 ? '1' : '0';
 
     const body: Record<string, Object> = await BiliHttp.getJson(
-      BiliHttp.API_HOST, '/x/web-interface/index/top/feed/rcmd', query, 'https://www.bilibili.com/');
+      BiliHttp.API_HOST, path, query, 'https://www.bilibili.com/');
     const code: number = J.num(body, 'code');
     if (code !== 0) {
       const message: string = J.str(body, 'message');

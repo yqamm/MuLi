@@ -50,7 +50,7 @@ export class AppPrefs {
   static readonly KEY_REC_HIDE_LIVE: string = 'muli_recHideLive';
   /** 空降助手总开关（默认关；开启后播放页显示空降跳段提示，配置专项进辅助功能页） */
   static readonly KEY_SB_ENABLED: string = 'muli_sbEnabled';
-  /** 推荐流来源：0 = 手机端接口，1 = Web 端接口（下标对应 REC_FEED_LABELS） */
+  /** 推荐流来源：0 = 手机端接口，1 = Web 端接口，2 = 桌面端接口（下标对应 REC_FEED_LABELS） */
   static readonly KEY_REC_FEED: string = 'muli_recFeed';
 
   /**
@@ -111,7 +111,7 @@ export class AppPrefs {
   static readonly DYN_QUICK_FETCH_LIMIT: number = 40;
 
   /** 推荐流来源候选（下标即存储值） */
-  static readonly REC_FEED_LABELS: Array<string> = ['手机端', 'Web端'];
+  static readonly REC_FEED_LABELS: Array<string> = ['手机端', 'Web端', '桌面端'];
 
   /** 启动时把磁盘设置灌进 AppStorage（默认值先写，磁盘值覆盖） */
   static async load(context: common.UIAbilityContext): Promise<void> {

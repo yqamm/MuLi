@@ -1,8 +1,27 @@
 import { media } from '@kit.MediaKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { BiliHttp } from './BiliHttp';
+import { PlayStartupTrace, TraceStage } from './PlayStartupTrace';
 
 const TAG = 'MuLiPlayer';
+/**
+ * AVPlayer 错误码归一（P0-3，对照 Pilink 的 errText / codeOf）。
+ *
+ * 系统 / 解码器给的是一串数字码，直接抛给用户既看不懂也没法判断要不要重试；
+ * 这里把常见码翻成「用户能理解 + 能决定重试或换源」的短句，未收录的码保留原始数字。
+ */
+const PLAYER_ERROR_TEXT: Record<number, string> = {
+  5400101: '播放器资源不足，请稍后重试',
+  5400102: '当前状态不支持该操作，请重试',
+  5400103: '网络或数据读写异常，请检查网络后重试',
+  5400104: '播放超时，请检查网络后重试',
+  5400105: '播放器服务异常，请重新进入播放页',
+  5400106: '不支持的音视频格式',
+  5400107: '音频输出被其他应用占用',
+  5400108: '播放参数无效，请重试',
+  5400109: '播放器状态异常，请重试'
+};
+
 /** 等首帧的兜底时长（ms）：超过就先出声，宁可早一点响，也不能整段静音 */
 const AUDIO_GRACE_MS: number = 1600;
 /** 「进度在走、画面没出来」的判定时长（ms）：命中即认为视频轨/画布异常 */
@@ -20,8 +39,25 @@ const SEEK_AUDIO_HOLD_MS: number = 3500;
 const AUDIO_RESUME_DELAY_MS: number = 260;
 /** 自动音画对齐的最小间隔（ms）：太频繁会让声音一顿一顿 */
 const AUDIO_ALIGN_INTERVAL_MS: number = 2000;
-/** 自动音画对齐的容差（ms）：超过才纠正，小偏差交给播放器自己追 */
+/** 自动音画对齐的容差（ms）：超过才纠正，小偏差交给播放器自己追（保留旧口径，用于停帧恢复等场景） */
 const AUDIO_ALIGN_TOLERANCE_MS: number = 600;
+/**
+ * 音频管线时基差补偿（ms，V2.3.0，对照 Pilink 的 150ms 偏置）。
+ *
+ * 音轨解码 → 音频渲染管线本身约 150ms 延迟，`audio.currentTime` 读到的位置
+ * 与耳朵听到的声音有一个系统性的偏移；不补偿就会把正常的声音判成「超前」而反复回拉。
+ * 该值先按默认 150ms 落地，后续按机型日志（logDriftSample）标定，不硬写死成别的值。
+ */
+const AUDIO_PIPELINE_BIAS_MS: number = 150;
+/** 非对称死区（ms）：音频超前判定阈值 / 落后判定阈值。超前更容易被听出来，所以更紧 */
+const AUDIO_AHEAD_TOLERANCE_MS: number = 450;
+const AUDIO_BEHIND_TOLERANCE_MS: number = 600;
+/** 连拍确认：连续 N 次同向超阈才真正 seek，避免单次抖动反复拽音轨 */
+const AUDIO_ALIGN_CONFIRM_COUNT: number = 3;
+/** 连拍确认的采样间隔（ms）：发现超阈后加快采样确认 */
+const AUDIO_ALIGN_CONFIRM_MS: number = 300;
+/** 漂移采样日志的最小间隔（ms）：避免每 100ms 的 timeUpdate 都刷日志 */
+const AUDIO_DRIFT_LOG_INTERVAL_MS: number = 2000;
 /**
  * 「视频真的在前进」的判定窗口（ms，V2.2.2 补充）。
  *
@@ -94,6 +130,28 @@ export class VideoPlayer {
   private stallTimer: number = -1;
   /** 音画保护期截止时刻（ms）：用户拖动进度条后的一段时间内不做自动对齐（V2.1.7） */
   private audioAlignHoldUntil: number = 0;
+  /**
+   * 视频保持窗口截止时刻（ms，V2.3.0）：
+   * 用户拖动 / 冷 seek 后，画面位置会短暂停住等待新关键帧；
+   * 这段时间内 checkVideoProgress 的停帧判定必须让路，否则会被误判成「画面卡死」并触发自救。
+   */
+  private videoHoldUntil: number = 0;
+  /** seek 看门狗：超过该时长仍未从 seek 中恢复，尝试重新对齐 / 交回页面 */
+  private videoSeekTimeoutTimer: number = -1;
+  /** 音频预热截止时刻（ms，V2.3.0）：冷 seek 后音轨落地前不开放 audioGateOpen */
+  private audioWarmupUntil: number = 0;
+  /** 对齐方向：-1 = 音频落后（需向前追），1 = 音频超前（需回拉），0 = 未定；用于连拍确认 */
+  private audioAlignDir: number = 0;
+  /** 连续同向超阈的采样计数（V2.3.0 连拍确认） */
+  private audioAlignStreak: number = 0;
+  /** 上一次写漂移采样日志的时刻（ms） */
+  private lastDriftLogAt: number = 0;
+  /** 稳态观测：最近一次 seek 的目标位置与落地时刻（用于验收「seek 落地偏差 <100ms」） */
+  private lastSeekTarget: number = -1;
+  private lastSeekAt: number = 0;
+  private lastSeekLandingDeviation: number = -1;
+  /** 连拍确认的补采样定时器（V2.3.0） */
+  private alignConfirmTimer: number = -1;
   /** 延迟续播音轨的定时器：seek 完成后把被播放器停掉的音轨接回来（V2.1.7） */
   private audioResumeTimer: number = -1;
   /** 已在 seek 后的续播里重试过的次数：避免无限重试 */
@@ -175,6 +233,12 @@ export class VideoPlayer {
     return `#${this.instId} v=${v} a=${au} pos=${this.positionMs} released=${this.released}`;
   }
 
+  /** 把 AVPlayer 错误码翻成用户可读的一句话（P0-3 错误码归一） */
+  static errorText(code: number): string {
+    const mapped: string | undefined = PLAYER_ERROR_TEXT[code];
+    return mapped !== undefined ? mapped : `播放失败（${code}）`;
+  }
+
   /** 诊断用：当前所有实例的状态 */
   static dumpAll(): string {
     const parts: Array<string> = [];
@@ -219,6 +283,34 @@ export class VideoPlayer {
   /** 画面加载 / 缓冲 / 停帧状态变化（V2.2.2 补充）：true=正在等画面，false=画面已恢复 */
   onBufferingChange: (buffering: boolean) => void = () => {
   };
+
+  /**
+   * 摘掉挂在播放器上的页面回调（P0-4 交接用）。
+   *
+   * 页面销毁把小窗交给 PiPHost 后，页面实例马上失效；若不摘掉回调，
+   * 后续 stateUpdate / timeUpdate 还会打到已销毁页面的 @State 上，甚至把新页面认领的播放器
+   * 再次写回旧页面的状态里。托管方接管时调用一次，新页面认领后自己重新挂回调。
+   */
+  clearCallbacks(): void {
+    this.onStateChange = () => {
+    };
+    this.onProgress = () => {
+    };
+    this.onError = () => {
+    };
+    this.onCompleted = () => {
+    };
+    this.onAudioFailed = () => {
+    };
+    this.onVideoStalled = () => {
+    };
+    this.onVideoSize = () => {
+    };
+    this.onBufferingChange = () => {
+    };
+    this.clearBufferingShowTimer();
+    this.bufferingActive = false;
+  }
 
   /** 缓冲提示延迟显示的定时器（V2.2.3 补充）：-1 表示未挂起 */
   private bufferingShowTimer: number = -1;
@@ -273,6 +365,11 @@ export class VideoPlayer {
     this.userPausedByIntent = paused;
   }
 
+  /** 当前播放器上记录的「用户主动暂停」意图（小窗还原交接给新页时沿用） */
+  get pausedByIntent(): boolean {
+    return this.userPausedByIntent;
+  }
+
   get isPlaying(): boolean {
     return this.player !== undefined && this.player.state === 'playing';
   }
@@ -319,6 +416,7 @@ export class VideoPlayer {
     this.releaseAudio();
     this.pendingUrl = url;
     this.pendingAudioUrl = audioUrl;
+    PlayStartupTrace.mark(TraceStage.SOURCE);
     if (this.surfaceId.length === 0 || this.preparing) {
       return;
     }
@@ -394,6 +492,7 @@ export class VideoPlayer {
       }
       console.info(`${TAG} state=${state}`);
       if (state === 'initialized') {
+        PlayStartupTrace.mark(TraceStage.INITIALIZED);
         if (this.surfaceId.length > 0) {
           try {
             player.surfaceId = this.surfaceId;
@@ -405,9 +504,10 @@ export class VideoPlayer {
           console.info(`${TAG} prepare resolved`);
         }).catch((err: BusinessError) => {
           console.error(`${TAG} prepare failed: ${err.code} ${err.message}`);
-          this.onError('视频准备失败');
+          this.onError(VideoPlayer.errorText(err.code));
         });
       } else if (state === 'prepared') {
+        PlayStartupTrace.mark(TraceStage.PREPARED);
         this.prepared = true;
         this.preparing = false;
         this.applyScaleType(player);
@@ -476,6 +576,7 @@ export class VideoPlayer {
       }
       this.videoRendering = true;
       this.audioGateOpen = true;
+      PlayStartupTrace.mark(TraceStage.FIRST_FRAME);
       // V2.2.2 补充：首帧到了，收起「加载中」转圈
       this.setBuffering(false);
       this.renderStartedAt = Date.now();
@@ -539,37 +640,38 @@ export class VideoPlayer {
         }
       }
       /**
-       * 音画对齐（V2.1.7 收紧）。
+       * 音画对齐（V2.1.7 收紧，V2.3.0 精细化）。
        *
        * 旧实现「每秒一次、偏差超过 400ms 就 seek」在拖动进度条后会连续触发：
        * 音轨的 seek 还没落地，下一次采样又按旧位置算出差值，于是 seek 叠着 seek，
        * 声音听起来就是「先没声、再一顿一顿」。
-       * 现在：拖动后的保护期内完全不动；之后 2 秒最多对齐一次、容差 600ms，
-       * 留给播放器自己追，也让用户几乎听不出校正。
+       * V2.3.0 起改为：保护期内完全不动；之后 2 秒一次采样，带符号偏差 + 管线时基差补偿
+       * + 非对称死区 + 连续确认才 seek（见 sampleAudioAlign）。
        */
-      const audio: media.AVPlayer | undefined = this.audioPlayer;
-      if (audio !== undefined && this.audioPrepared && audio.state === 'playing' &&
-        !this.bufferingActive && !this.freezeHeld) {
-        if (now >= this.audioAlignHoldUntil && now - this.audioSyncedAt > AUDIO_ALIGN_INTERVAL_MS) {
-          this.audioSyncedAt = now;
-          const diff: number = Math.abs(audio.currentTime - positionMs);
-          if (diff > AUDIO_ALIGN_TOLERANCE_MS) {
-            // 对齐本身也算一次 seek：同样进入保护期，别让下一次采样立刻又拽一遍
-            this.audioAlignHoldUntil = now + SEEK_AUDIO_HOLD_MS;
-            try {
-              audio.seek(Math.max(0, Math.floor(positionMs)));
-            } catch (err) {
-              // 个别机型 seek 中会抛，下次再对齐
-            }
-          }
-        }
-      }
+      this.sampleAudioAlign(positionMs, now);
     });
     player.on('durationUpdate', (durationMs: number) => {
       if (generation !== this.generation || this.player !== player) {
         return;
       }
       this.onProgress(Math.max(0, player.currentTime), Math.max(0, durationMs));
+    });
+    /**
+     * seek 落地（V2.3.0 稳态观测）：记录「seek 落地偏差」，用于验收口径 <100ms，
+     * 同时解除视频保持窗口（对照 Pilink 的 enterSeeking → 落地退出）。
+     */
+    player.on('seekDone', (positionMs: number) => {
+      if (generation !== this.generation || this.player !== player) {
+        return;
+      }
+      const landed: number = Math.max(0, positionMs);
+      this.videoHoldUntil = 0;
+      this.audioAlignHoldUntil = Date.now() + SEEK_AUDIO_HOLD_MS;
+      if (this.lastSeekTarget >= 0) {
+        this.lastSeekLandingDeviation = Math.abs(landed - this.lastSeekTarget);
+        console.info(`${TAG}[${this.instId}] seek done target=${this.lastSeekTarget} landed=${Math.floor(landed)} ` +
+          `deviation=${Math.floor(this.lastSeekLandingDeviation)} cost=${Date.now() - this.lastSeekAt}ms`);
+      }
     });
     player.on('error', (error: BusinessError) => {
       if (generation !== this.generation || this.player !== player) {
@@ -578,7 +680,7 @@ export class VideoPlayer {
       console.error(`${TAG} error ${error.code} ${error.message}`);
       // 主播放器出错时音轨还在响：那是「只闻其声」的来源，先掐掉
       this.pauseAudio();
-      this.onError(`播放失败（${error.code}）`);
+      this.onError(VideoPlayer.errorText(error.code));
     });
 
     // 设源：先用带 Referer/UA 的 MediaSource，被拒则退回直链（多数 CDN 允许无 Referer 直取）
@@ -701,6 +803,167 @@ export class VideoPlayer {
       }
     }
     this.audioStarting = false;
+  }
+
+  /**
+   * 一次音画对齐采样（V2.3.0，对照 Pilink checkDrift / measureAndResync）。
+   *
+   * 返回是否已经真正执行了 seek。调用方（timeUpdate / 连拍确认定时器）共用。
+   */
+  private sampleAudioAlign(positionMs: number, now: number, force: boolean = false): boolean {
+    const audio: media.AVPlayer | undefined = this.audioPlayer;
+    if (audio === undefined || !this.audioPrepared || audio.state !== 'playing') {
+      return false;
+    }
+    if (this.bufferingActive || this.freezeHeld) {
+      return false;
+    }
+    if (now < this.audioAlignHoldUntil) {
+      return false;
+    }
+    if (!force && now - this.audioSyncedAt <= AUDIO_ALIGN_INTERVAL_MS) {
+      return false;
+    }
+    this.audioSyncedAt = now;
+    const signedDiff: number = audio.currentTime - positionMs - AUDIO_PIPELINE_BIAS_MS;
+    const dir: number = signedDiff > 0 ? 1 : (signedDiff < 0 ? -1 : 0);
+    const threshold: number = dir > 0 ? AUDIO_AHEAD_TOLERANCE_MS : AUDIO_BEHIND_TOLERANCE_MS;
+    const over: boolean = Math.abs(signedDiff) > threshold;
+    this.logDriftSample('interval', signedDiff, positionMs, audio.currentTime);
+    if (this.audioAlignDir === dir && dir !== 0) {
+      this.audioAlignStreak++;
+    } else {
+      this.audioAlignDir = dir;
+      this.audioAlignStreak = over ? 1 : 0;
+    }
+    if (over && this.audioAlignStreak >= AUDIO_ALIGN_CONFIRM_COUNT) {
+      // 对齐本身也算一次 seek：同样进入保护期，别让下一次采样立刻又拽一遍
+      this.audioAlignHoldUntil = now + SEEK_AUDIO_HOLD_MS;
+      this.audioAlignDir = 0;
+      this.audioAlignStreak = 0;
+      try {
+        audio.seek(Math.max(0, Math.floor(positionMs)));
+        this.lastSeekTarget = Math.max(0, Math.floor(positionMs));
+        this.lastSeekAt = now;
+      } catch (err) {
+        // 个别机型 seek 中会抛，下次再对齐
+      }
+      return true;
+    }
+    if (over && this.audioAlignStreak === 1) {
+      // 发现超阈：加快采样节奏做连拍确认（等下一次 timeUpdate 太慢，这里用定时器补采样）
+      this.armAudioAlignConfirm();
+    }
+    return false;
+  }
+
+  /** 连拍确认的补采样：发现超阈后按 AUDIO_ALIGN_CONFIRM_COUNT 的间隔再做 N-1 次采样 */
+  private armAudioAlignConfirm(): void {
+    if (this.alignConfirmTimer !== -1) {
+      return;
+    }
+    const generation: number = this.generation;
+    let left: number = AUDIO_ALIGN_CONFIRM_COUNT - 1;
+    const tick = (): void => {
+      this.alignConfirmTimer = -1;
+      if (generation !== this.generation || this.released || left <= 0) {
+        return;
+      }
+      left--;
+      const player: media.AVPlayer | undefined = this.player;
+      if (player === undefined || player.state !== 'playing') {
+        return;
+      }
+      const seeked: boolean = this.sampleAudioAlign(Math.max(0, player.currentTime), Date.now(), true);
+      if (!seeked && left > 0) {
+        this.alignConfirmTimer = setTimeout(tick, AUDIO_ALIGN_CONFIRM_MS);
+      }
+    };
+    this.alignConfirmTimer = setTimeout(tick, AUDIO_ALIGN_CONFIRM_MS);
+  }
+
+  /**
+   * 漂移采样日志（V2.3.0）：字段口径与 Pilink logDriftSample 对齐，
+   * 含 instId / generation / pos / audioPos / signedDiff / alignHold / vState / aState / buffering。
+   */
+  private logDriftSample(reason: string, signedDiff: number, pos: number, audioPos: number): void {
+    const now: number = Date.now();
+    if (now - this.lastDriftLogAt < AUDIO_DRIFT_LOG_INTERVAL_MS) {
+      return;
+    }
+    this.lastDriftLogAt = now;
+    const v: string = this.player === undefined ? 'none' : this.player.state;
+    const a: string = this.audioPlayer === undefined ? 'none' : this.audioPlayer.state;
+    console.info(`${TAG}[${this.instId}] drift reason=${reason} gen=${this.generation} pos=${Math.floor(pos)} ` +
+      `audioPos=${Math.floor(audioPos)} signedDiff=${Math.floor(signedDiff)} alignHold=${this.audioAlignHoldUntil > now} ` +
+      `vState=${v} aState=${a} buffering=${this.bufferingActive} freeze=${this.freezeHeld}`);
+  }
+
+  /**
+   * 视频保持窗口（V2.3.0，对照 Pilink holdVideoFor）：
+   * seek 落地前冻结停帧判定，避免拖动过程中被 checkVideoProgress 误判成卡死。
+   */
+  private holdVideoFor(ms: number): void {
+    this.videoHoldUntil = Math.max(this.videoHoldUntil, Date.now() + Math.max(0, ms));
+  }
+
+  /**
+   * seek 看门狗（V2.3.0，对照 armVideoSeekTimeout）：
+   * 超时仍未收到 seekDone / 位置变化，就再踢一脚并交回页面自救。
+   */
+  private armVideoSeekTimeout(ms: number): void {
+    if (this.videoSeekTimeoutTimer !== -1) {
+      clearTimeout(this.videoSeekTimeoutTimer);
+    }
+    const generation: number = this.generation;
+    this.videoSeekTimeoutTimer = setTimeout(() => {
+      this.videoSeekTimeoutTimer = -1;
+      if (generation !== this.generation || this.released) {
+        return;
+      }
+      const player: media.AVPlayer | undefined = this.player;
+      if (player === undefined || player.state !== 'playing') {
+        return;
+      }
+      const now: number = Date.now();
+      if (now < this.videoHoldUntil) {
+        // 还在保持期内：重新挂一次看门狗，不打断
+        this.armVideoSeekTimeout(ms);
+        return;
+      }
+      if (this.lastSeekTarget >= 0 && Math.abs(player.currentTime - this.lastSeekTarget) > 400) {
+        console.warn(`${TAG}[${this.instId}] seek timeout: target=${this.lastSeekTarget} pos=${player.currentTime}`);
+        try {
+          player.seek(this.lastSeekTarget);
+        } catch (err) {
+          console.warn(`${TAG} seek timeout retry ignored: ${String(err)}`);
+        }
+        this.lastSeekAt = now;
+      }
+    }, Math.max(100, ms));
+  }
+
+  /**
+   * 音频预热（V2.3.0，对照 Pilink armAudioWarmup）：
+   * 冷 seek 后音轨要重新解码落位，落地前不开放 audioGateOpen 并进入对齐保护期，
+   * 避免「刚拖完声音先响一截、又被拽回去」。
+   */
+  private armAudioWarmup(ms: number): void {
+    this.audioWarmupUntil = Date.now() + Math.max(0, ms);
+    this.audioAlignHoldUntil = Math.max(this.audioAlignHoldUntil, this.audioWarmupUntil);
+    this.audioGateOpen = false;
+    const generation: number = this.generation;
+    const timer: number = setTimeout(() => {
+      if (generation !== this.generation || this.released) {
+        return;
+      }
+      if (Date.now() >= this.audioWarmupUntil && this.videoRendering) {
+        this.audioGateOpen = true;
+        this.maybeStartAudio();
+      }
+    }, Math.max(0, ms));
+    // 预热定时器不长期持有：过了就过了
+    void timer;
   }
 
   private async releaseAudio(): Promise<void> {
@@ -836,7 +1099,10 @@ export class VideoPlayer {
     // 全球只允许一条音轨出声：任何孤儿音轨（release 被拒、异步分支遗留）在这一刻被摁停
     VideoPlayer.silenceOtherAudio(audio);
     this.audioSyncedAt = Date.now();
-    audio.play().catch(() => {
+    audio.play().then(() => {
+      PlayStartupTrace.mark(TraceStage.AUDIO_OUT);
+      PlayStartupTrace.logSummary();
+    }).catch(() => {
     });
   }
 
@@ -859,7 +1125,10 @@ export class VideoPlayer {
     console.info(`${TAG}[${this.instId}] start audio now: state=${audio.state} pos=${audio.currentTime}`);
     VideoPlayer.silenceOtherAudio(audio);
     this.audioSyncedAt = Date.now();
-    audio.play().catch((err: BusinessError) => {
+    audio.play().then(() => {
+      PlayStartupTrace.mark(TraceStage.AUDIO_OUT);
+      PlayStartupTrace.logSummary();
+    }).catch((err: BusinessError) => {
       console.warn(`${TAG} audio play ignored: ${String(err)}`);
     });
   }
@@ -958,7 +1227,10 @@ export class VideoPlayer {
     }
     console.info(`${TAG}[${this.instId}] audio play: gate=${this.audioGateOpen} rendered=${this.videoRendering}`);
     VideoPlayer.silenceOtherAudio(audio);
-    audio.play().catch(() => {
+    audio.play().then(() => {
+      PlayStartupTrace.mark(TraceStage.AUDIO_OUT);
+      PlayStartupTrace.logSummary();
+    }).catch(() => {
     });
   }
 
@@ -1007,6 +1279,8 @@ export class VideoPlayer {
        * 现在只要「在播 + 一帧都没渲染过」就认定异常。
        */
       console.warn(`${TAG}[${this.instId}] no render frame: pos=${player.currentTime} state=${player.state}`);
+      PlayStartupTrace.mark(TraceStage.STALL);
+      PlayStartupTrace.flush();
       // 这时声音对用户就是「凭空冒出来的声音」，先收掉再交给页面补救
       this.audioGateOpen = false;
       this.pauseAudio();
@@ -1016,6 +1290,14 @@ export class VideoPlayer {
 
   private clearTimers(): void {
     this.clearBufferingShowTimer();
+    if (this.alignConfirmTimer !== -1) {
+      clearTimeout(this.alignConfirmTimer);
+      this.alignConfirmTimer = -1;
+    }
+    if (this.videoSeekTimeoutTimer !== -1) {
+      clearTimeout(this.videoSeekTimeoutTimer);
+      this.videoSeekTimeoutTimer = -1;
+    }
     if (this.audioGraceTimer !== -1) {
       clearTimeout(this.audioGraceTimer);
       this.audioGraceTimer = -1;
@@ -1072,12 +1354,17 @@ export class VideoPlayer {
     if (!this.videoRendering || this.userPausedByIntent) {
       return;
     }
-    // 正常等待网络缓冲（播放器已自行暂停解码）：不算画面卡死，不做停帧自救
-    if (this.bufferingActive && !this.freezeHeld) {
-      this.lastAdvanceAt = Date.now();
+    const now: number = Date.now();
+    // V2.3.0：seek 保持窗口内不做停帧判定（对照 Pilink enterSeeking / enterPreroll）
+    if (now < this.videoHoldUntil) {
+      this.lastAdvanceAt = now;
       return;
     }
-    const now: number = Date.now();
+    // 正常等待网络缓冲（播放器已自行暂停解码）：不算画面卡死，不做停帧自救
+    if (this.bufferingActive && !this.freezeHeld) {
+      this.lastAdvanceAt = now;
+      return;
+    }
     const idle: number = now - Math.max(this.lastAdvanceAt, this.renderStartedAt);
     if (idle < FREEZE_DETECT_MS) {
       return;
@@ -1255,16 +1542,24 @@ export class VideoPlayer {
       return;
     }
     const target: number = Math.max(0, Math.floor(positionMs));
+    const now: number = Date.now();
     // 换画布重建播放器时要回到这里；拖进度条本身也更新它，避免中途重建跳回旧位置
     this.restorePositionMs = target;
     // 用户主动 seek：给「前进窗口」续一口气，避免拖动/seek 落地期间被误判成停帧
-    this.lastAdvanceAt = Date.now();
+    this.lastAdvanceAt = now;
+    // V2.3.0：冷 seek 的视频保持 + seek 看门狗（对照 Pilink holdVideoFor / armVideoSeekTimeout）
+    this.lastSeekTarget = target;
+    this.lastSeekAt = now;
+    this.holdVideoFor(1800);
+    this.armVideoSeekTimeout(4000);
     try {
       this.player.seek(target);
     } catch (err) {
       console.warn(`${TAG} seek ignored: ${String(err)}`);
     }
     this.seekAudio(target);
+    // V2.3.0：音频预热（对照 Pilink armAudioWarmup），落地前不开放音轨闸门
+    this.armAudioWarmup(800);
   }
 
   /**
@@ -1368,6 +1663,7 @@ export class VideoPlayer {
       player.off('stateChange');
       player.off('timeUpdate');
       player.off('durationUpdate');
+      player.off('seekDone');
       player.off('startRenderFrame');
       player.off('bufferingUpdate');
       player.off('error');

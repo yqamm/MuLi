@@ -34,6 +34,19 @@ export class BackgroundPlaybackTask {
     return BackgroundPlaybackTask.owners.has(owner);
   }
 
+  /** 把一个 owner 的占用转给另一个（小窗还原压回新播放页时，后台任务归新页继续持有） */
+  static transfer(fromOwner: string, toOwner: string): void {
+    if (fromOwner.length === 0 || toOwner.length === 0 || fromOwner === toOwner) {
+      return;
+    }
+    if (!BackgroundPlaybackTask.owners.has(fromOwner)) {
+      return;
+    }
+    BackgroundPlaybackTask.owners.delete(fromOwner);
+    BackgroundPlaybackTask.owners.add(toOwner);
+    console.info(`MuLi background task owner transferred ${fromOwner} -> ${toOwner}`);
+  }
+
   /**
    * 确保长时任务在跑；返回本页是否可以认为「后台播放已受保护」。
    * owner 登记是幂等的，同一页面重复调用不会重复启动。

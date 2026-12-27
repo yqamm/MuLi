@@ -9,7 +9,22 @@
  * （上报只带 uuid、无响应体，用 GET 而不是 POST —— PiliNara 同款行为。）
  */
 
-import { BiliHttp } from './BiliHttp';
+import { BiliHttp, J } from './BiliHttp';
+
+/** 空降助手分类展示信息（配置页列表用） */
+export class SponsorCategoryInfo {
+  key: string = '';
+  title: string = '';
+  desc: string = '';
+  color: string = '#888888';
+}
+
+/** 空降助手用户统计（GET /api/userInfo） */
+export class SponsorUserInfo {
+  viewCount: number = 0;
+  minutesSaved: number = 0;
+  segmentCount: number = 0;
+}
 
 /** 片段分类（与社区数据库的 category 字段一一对应） */
 export class SponsorCategory {
@@ -25,6 +40,45 @@ export class SponsorCategory {
   static readonly MUSIC_OFFTOPIC: string = 'music_offtopic';
   static readonly PADDING: string = 'padding';
   static readonly JUMPSCARE: string = 'jumpscare';
+
+  private static info(key: string, title: string, desc: string, color: string): SponsorCategoryInfo {
+    const item: SponsorCategoryInfo = new SponsorCategoryInfo();
+    item.key = key;
+    item.title = title;
+    item.desc = desc;
+    item.color = color;
+    return item;
+  }
+
+  /** 全部分类（顺序与 SponsorBlock 官方一致，配置页按此渲染） */
+  static all(): Array<SponsorCategoryInfo> {
+    const list: Array<SponsorCategoryInfo> = [];
+    list.push(SponsorCategory.info(SponsorCategory.SPONSOR, '赞助广告',
+      '视频中直接推广金主产品的片段', '#00d46a'));
+    list.push(SponsorCategory.info(SponsorCategory.SELF_PROMO, '自我推广',
+      'UP 主宣传自己的频道、周边或其它作品', '#ffbf00'));
+    list.push(SponsorCategory.info(SponsorCategory.EXCLUSIVE_ACCESS, '独家/会员推广',
+      '推广只有会员或特定渠道才能看到的内容', '#008aff'));
+    list.push(SponsorCategory.info(SponsorCategory.INTERACTION, '互动求三连',
+      '提醒点赞、投币、收藏、关注的片段', '#cc00ff'));
+    list.push(SponsorCategory.info(SponsorCategory.POI_HIGHLIGHT, '精彩时刻',
+      '精彩看点、高光回放', '#ff1684'));
+    list.push(SponsorCategory.info(SponsorCategory.INTRO, '开场动画',
+      '片头动画或固定开场白', '#00ffff'));
+    list.push(SponsorCategory.info(SponsorCategory.OUTRO, '片尾',
+      '片尾字幕、结束画面', '#0202ed'));
+    list.push(SponsorCategory.info(SponsorCategory.PREVIEW, '回顾预告',
+      '本集回顾或下集预告', '#008fd6'));
+    list.push(SponsorCategory.info(SponsorCategory.FILLER, '填充内容',
+      '与主题无关的填充、闲聊片段', '#7300ff'));
+    list.push(SponsorCategory.info(SponsorCategory.MUSIC_OFFTOPIC, '音乐无关',
+      '非音乐视频中的歌曲片段', '#ff9900'));
+    list.push(SponsorCategory.info(SponsorCategory.PADDING, '黑屏填充',
+      '黑屏、静音等填充片段', '#cccccc'));
+    list.push(SponsorCategory.info(SponsorCategory.JUMPSCARE, '惊吓片段',
+      '突然出现的惊吓画面或音效', '#ff0000'));
+    return list;
+  }
 
   /** 短标题（进度条图例 / 跳过提示用） */
   static shortTitle(category: string): string {
@@ -138,13 +192,17 @@ export class SponsorBlockService {
    * 失败 / 没有数据返回空数组 —— 空降助手是「补充信息」，绝不能拖垮起播。
    */
   static async segments(bvid: string, cid: number,
-    server: string = SponsorBlockService.DEFAULT_SERVER): Promise<Array<SponsorSegment>> {
+    server: string = SponsorBlockService.DEFAULT_SERVER,
+    userId: string = ''): Promise<Array<SponsorSegment>> {
     try {
       // 服务器是第三方社区站，不是 b 站 API：不带 Cookie、不带 b 站 Referer
       const base: string = server.replace(/\/+$/, '');
+      const query: Record<string, string> = { 'videoID': bvid, 'cid': `${cid}` };
+      if (userId.length > 0) {
+        query['userID'] = userId;
+      }
       const res: Record<string, Object> = await BiliHttp.getJson(
-        base.replace('https://', ''), '/api/skipSegments',
-        { 'videoID': bvid, 'cid': `${cid}` }, server + '/');
+        base.replace('https://', ''), '/api/skipSegments', query, server + '/');
       if (!Array.isArray(res)) {
         return [];
       }
@@ -162,6 +220,39 @@ export class SponsorBlockService {
     } catch (err) {
       console.warn(`MuLiSponsorBlock segments failed: ${String(err)}`);
       return [];
+    }
+  }
+
+  /** 检查服务器在线状态（GET /api/status/uptime 返回数字文本，PiliNara 同款判定） */
+  static async uptime(server: string = SponsorBlockService.DEFAULT_SERVER): Promise<boolean> {
+    try {
+      const base: string = server.replace(/\/+$/, '');
+      const text: string = await BiliHttp.getText(base.replace('https://', ''), '/api/status/uptime',
+        {}, base + '/');
+      return text.trim().length > 0 && /^\d+$/.test(text.trim());
+    } catch (err) {
+      return false;
+    }
+  }
+
+  /** 查询该用户 ID 的社区统计数据（观看次数 / 节省分钟数 / 提交片段数） */
+  static async userInfo(userId: string,
+    server: string = SponsorBlockService.DEFAULT_SERVER): Promise<SponsorUserInfo | null> {
+    if (userId.length === 0) {
+      return null;
+    }
+    try {
+      const base: string = server.replace(/\/+$/, '');
+      const body: Record<string, Object> = await BiliHttp.getJson(
+        base.replace('https://', ''), '/api/userInfo',
+        { 'userID': userId, 'values': '["viewCount","minutesSaved","segmentCount"]' }, base + '/');
+      const info: SponsorUserInfo = new SponsorUserInfo();
+      info.viewCount = J.num(body, 'viewCount');
+      info.minutesSaved = J.num(body, 'minutesSaved');
+      info.segmentCount = J.num(body, 'segmentCount');
+      return info;
+    } catch (err) {
+      return null;
     }
   }
 

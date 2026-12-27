@@ -10,6 +10,7 @@ import { BOTTOM_PAD_PHONE, PAGE_PADDING } from '../common/DesignSpec';
 import { durationText, plainCount, shortCount } from '../common/Format';
 import { AuthorStat, FavFolder, SeasonEpisode, UserOpenParam, UserProfile, VideoCard, VideoDetail, VideoOpenParam, emptyVideoCard } from '../model/BiliModels';
 import { PlaySource, VideoService } from '../services/VideoService';
+import { SubtitleItem, SubtitleParser, SubtitleTrack } from '../services/SubtitleService';
 import { VideoPlayer } from '../services/VideoPlayer';
 import { RecommendService } from '../services/RecommendService';
 import { RecommendProfile } from '../services/RecommendProfile';
@@ -23,6 +24,7 @@ import { CommentImageService, COMMENT_PICTURE_MAX } from '../services/CommentIma
 import { CommentImageViewer } from '../components/CommentImageViewer';
 import { InteractiveService, VideoRelation } from '../services/InteractiveService';
 import { HiddenCommentStore } from '../services/HiddenCommentStore';
+import { CommentFilterService } from '../services/CommentFilterService';
 import { LibraryService } from '../services/LibraryService';
 import { HistoryStore } from '../services/HistoryStore';
 import { BiliCookie } from '../services/BiliHttp';
@@ -33,6 +35,8 @@ import { PlaybackSession, PlaybackSnapshot } from '../services/PlaybackSession';
 import { PlaybackGuard } from '../services/PlaybackGuard';
 import { PiPRegistry } from '../services/PiPRegistry';
 import { PiPHost } from '../services/PiPHost';
+import { PiPStill } from '../services/PiPStill';
+import { probeMediaTtfb, PlayStartupTrace } from '../services/PlayStartupTrace';
 import { BackgroundPlaybackTask } from '../services/BackgroundPlaybackTask';
 import { ListFooter, StateView } from '../components/StateView';
 import { LevelBadge } from '../components/LevelBadge';
@@ -443,6 +447,20 @@ export struct VideoPage {
   @State sponsorSegments: Array<SponsorSegment> = [];
   /** 已自动跳过的片段 uuid：每个片段只跳一次，用户拖回不再强行拽走 */
   private sbSkipped: Set<string> = new Set<string>();
+  /** 空降助手上一帧进度（判断是自然播放进入还是拖动进入片段，P1-5） */
+  private sbLastPos: number = -1;
+  /** 最近一次自动跳过的片段（always 模式下防止同一片段每帧重复触发） */
+  private sbLastSkipUuid: string = '';
+  private sbLastSkipAt: number = 0;
+  /** 评论过滤设置 tick（P1-7）：设置页改动后立即刷新评论区 */
+  @StorageLink('muli_commentFilterTick') @Watch('onCommentFilterChanged') commentFilterTick: number = 0;
+  /** 播放器偏好 tick（P2-2）：设置页改动后重新读取 PlayerPrefs */
+  @StorageLink('muli_playerPrefsTick') @Watch('onPlayerPrefsChanged') playerPrefsTick: number = 0;
+  /** 当前请求的清晰度 / 自动降低清晰度累计次数 / 自动降档后的目标档（P2-2） */
+  private activeQn: number = 0;
+  private autoDownAttempts: number = 0;
+  private autoDownQn: number = 0;
+  private autoDownTimer: number = -1;
   /** 玩家偏好（设置面板通过 $prefs 双向绑定） */
   @State prefs: PlayerPrefs = new PlayerPrefs();
   /** 手势 HUD 文案 */
@@ -579,6 +597,11 @@ export struct VideoPage {
   @State danmakuComposerVisible: boolean = false;
   @State danmakuDraft: string = '';
   @State danmakuSending: boolean = false;
+  /** CC 字幕（P0-3）：当前应显示的一句，空串表示不显示 */
+  @State subtitleText: string = '';
+  private subtitleItems: Array<SubtitleItem> = [];
+  /** 字幕请求归属：换视频后旧响应直接丢弃 */
+  private subtitleRequestKey: string = '';
 
   /** 拖动进度条期间暂停跟随播放进度 */
   private dragging: boolean = false;
@@ -702,6 +725,10 @@ export struct VideoPage {
    * 否则「用户暂停 → 锁屏 → 系统把画面交给小窗」会被误判成「本来就该在播」而自动起播。
    */
   private userPaused: boolean = false;
+  /** P0-4：本页是「小窗还原」压回来的，且已认领托管播放器（跳过取流，沿用播放器当前进度） */
+  private handbackClaimed: boolean = false;
+  /** 小窗还原期间铺底的最近一帧静帧（P0-4，画布重挂期间避免黑屏） */
+  private restoringStill: string = '';
 
   /**
    * V2.1.9：屏幕已锁（SCREEN_OFF）。锁屏一律暂停，且这次锁屏期间所有自动续播 /
@@ -717,6 +744,79 @@ export struct VideoPage {
   private setUserPaused(paused: boolean): void {
     this.userPaused = paused;
     this.player.setUserPausedByIntent(paused);
+  }
+
+  /** 解析当前请求的清晰度（P2-2）：按网络类型取默认档，叠加流畅优先 / 免登录 / 自动降档 */
+  private resolvePlayQn(): number {
+    let qn: number = this.prefs.quality;
+    if (qn <= 0) {
+      qn = this.isMobileNetwork() ? this.prefs.cellQuality : this.prefs.wifiQuality;
+      if (qn <= 0) {
+        qn = 80;
+      }
+    }
+    if (this.prefs.smoothMode && qn > 64) {
+      qn = 64;
+    }
+    if (this.autoDownQn > 0 && this.autoDownQn < qn) {
+      qn = this.autoDownQn;
+    }
+    if (!BiliCookie.isLogin() && qn > 64 && !this.prefs.noLogin1080) {
+      qn = 64;
+    }
+    return qn;
+  }
+
+  /** 起播时是否携带 try_look（未登录 1080P 试看，P2-2） */
+  private tryLookEnabled(): boolean {
+    return !BiliCookie.isLogin() && this.prefs.noLogin1080;
+  }
+
+  /** 缓冲持续 5 秒仍未恢复：按「卡顿自动降低清晰度」降一档重载（最多两次） */
+  private scheduleAutoDown(): void {
+    if (!this.prefs.autoDownQuality || this.autoDownAttempts >= 2 || this.loading) {
+      return;
+    }
+    if (this.autoDownTimer !== -1) {
+      return;
+    }
+    this.autoDownTimer = setTimeout(() => {
+      this.autoDownTimer = -1;
+      if (!this.videoBuffering || !this.prefs.autoDownQuality) {
+        return;
+      }
+      this.autoLowerQuality();
+    }, 5000);
+  }
+
+  private clearAutoDownTimer(): void {
+    if (this.autoDownTimer !== -1) {
+      clearTimeout(this.autoDownTimer);
+      this.autoDownTimer = -1;
+    }
+  }
+
+  private autoLowerQuality(): void {
+    const cur: number = this.activeQn > 0 ? this.activeQn : 80;
+    const steps: Array<number> = [80, 64, 32, 16];
+    let next: number = 0;
+    for (let i = 0; i < steps.length; i++) {
+      if (steps[i] < cur) {
+        next = steps[i];
+        break;
+      }
+    }
+    if (next <= 0 || next >= cur) {
+      return;
+    }
+    this.autoDownAttempts += 1;
+    this.autoDownQn = next;
+    const pos: number = this.positionRawMs;
+    if (pos > 1000) {
+      this.player.setRestorePosition(pos);
+    }
+    this.toast(`播放卡顿，已自动降低至 ${PlayerPrefs.qualityName(next)}`);
+    this.loadPlayUrl();
   }
 
   /** 当前是否处于移动网络（蜂窝）；无法判断网络类型时按 WiFi 处理，不阻塞自动播放 */
@@ -978,6 +1078,25 @@ export struct VideoPage {
     this.pipPageId = `pip-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
     this.claimPlayback();
     this.startZombieWatch();
+    // P0-4：小窗点「还原」时导航宿主压回本页；按 bvid 认领托管中的播放器，
+    // 让画面接着播而不是新建播放器从头来（认领失败就按正常流程新建）。
+    const claimed: VideoPlayer | undefined = PiPHost.claimHandback(this.videoParam, this.pipPageId);
+    if (claimed !== undefined) {
+      console.info(`MuLiVideo handback claimed player page=${this.pipPageId} bvid=${this.videoParam.bvid}`);
+      // 字段初始化时已经建了一个空播放器（并登进了 VideoPlayer.registry）：
+      // 认领托管播放器后它就不用了，先摘掉登记，避免每次还原都攒一个空实例
+      const unusedPlayer: VideoPlayer = this.player;
+      this.player = claimed;
+      unusedPlayer.release();
+      this.handbackClaimed = true;
+      // P0-4：画布重挂期间先铺最近一帧静帧，避免还原瞬间黑屏（没有静帧时退回封面）
+      this.restoringStill = PiPStill.latestPath();
+      // 长时任务已随托管转到本页名下（PiPHost.claimHandback 里 transfer），这里把标志对齐，
+      // 否则本页 stopBackgroundTask() 会以为没申请过而漏释放
+      this.backgroundRunning = BackgroundPlaybackTask.hasOwner(this.pipPageId);
+      // 用户主动暂停的意图跟着播放器走：认领回来仍保持暂停，不因画布重建自动播起来
+      this.userPaused = claimed.pausedByIntent;
+    }
     this.player.onStateChange = (state: string) => {
       this.playing = state === 'playing';
       if (state === 'paused' || state === 'stopped' || state === 'completed') {
@@ -1027,6 +1146,11 @@ export struct VideoPage {
     };
     this.player.onBufferingChange = (buffering: boolean) => {
       this.videoBuffering = buffering;
+      if (buffering) {
+        this.scheduleAutoDown();
+      } else {
+        this.clearAutoDownTimer();
+      }
     };
     this.player.onProgress = (positionMs: number, durationMs: number) => {
       if (this.dragging) {
@@ -1063,6 +1187,8 @@ export struct VideoPage {
       }
       // 空降助手（V2.2.1）：进度 tick 里查片段命中，自动 seek 跳过
       this.sbAutoSkip(positionMs);
+      // CC 字幕（P0-3）：跟随真实播放进度，只在文本变化时改状态
+      this.syncSubtitle(positionMs);
       // 播控中心的进度条靠这条推送跟手（内部按 1 秒节流）
       this.syncPlaybackSession(false);
     };
@@ -1611,6 +1737,11 @@ export struct VideoPage {
     console.info(`MuLiPiP enter request page=${this.pipPageId} playing=${this.player.isPlaying} surface=${this.currentSurfaceId().length > 6 ? this.currentSurfaceId().slice(-6) : 'none'} armed=${this.pipAutoArmed}`);
     // 用户主动再开小窗，就取消「上次关窗后别自动再开」的抑制
     this.pipSuppressed = false;
+    // P0-4：进小窗前留一帧静帧（对照 Pilink capturePipStill），
+    // 之后小窗还原压回新页时用它铺底，避免画布重挂瞬间黑屏
+    PiPStill.capture(this.context(), 'muli_video_canvas').catch(() => {
+      // 截图失败时退回封面占位
+    });
     // 先乐观置位：startPiP 一返回系统就会把应用切到后台，
     // 'muli_app_background' 可能比 stateChange(STARTED) 先到，等它到了才置位就会把播放暂停，小窗成静止画面
     this.pipPlayingBefore = this.player.isPlaying;
@@ -2693,7 +2824,7 @@ export struct VideoPage {
        */
       PiPHost.adopt(this.pipPageId, ctrl, this.player, () => {
         this.stopBackgroundTask();
-      });
+      }, this.videoParam);
     } else if (ctrl !== undefined) {
       try {
         ctrl.off('stateChange');
@@ -2720,6 +2851,7 @@ export struct VideoPage {
     // 交给 PiPHost 继续放的时候这两件事都不能做（撤了自动拉起没事，但长时任务一停，
     // 后台的音频立刻被系统掐掉，小窗就只剩一帧画面）。
     if (!handoff) {
+      PiPStill.clear();
       this.disarmPiPAutoStart();
       this.stopBackgroundTask();
       PiPRegistry.release(this.pipPageId);
@@ -2760,6 +2892,65 @@ export struct VideoPage {
    * 只做一次 setSource —— 竖屏连播上滑能立刻出画，靠的就是这条路径。
    */
   private async loadDetail(prefetched?: PortraitPrefetch | null, keepForward: boolean = false): Promise<void> {
+    // V2.3.0 起播链路埋点：入口时刻打 entryTap，之后 sourceReady / prepared / firstFrame / audioOut 由播放器补点
+    PlayStartupTrace.begin(this.videoParam.bvid, this.prefs.quality);
+    // P0-4：小窗「还原」压回来的新页认领了托管的播放器：画布迟一步重新挂上时，
+    // 播放器会按自己记着的进度在原位置重建，这里不能再取流 / setSource，否则又从头开始。
+    if (this.handbackClaimed) {
+      this.handbackClaimed = false;
+      this.loading = true;
+      this.errorText = '';
+      const mobile: boolean = this.isMobileNetwork();
+      const allowed: boolean = this.autoPlay && (!mobile || this.mobileAutoPlay);
+      this.autoAllowed = allowed;
+      this.manualPending = false;
+      try {
+        const info: VideoDetail = await VideoService.detail(this.videoParam.bvid, this.videoParam.aid);
+        this.detail = info;
+        RecommendProfile.recordView(info.tname);
+        this.applyBriefPrefs();
+        this.loadTags(info.bvid);
+        this.videoParam.bvid = info.bvid;
+        this.videoParam.aid = info.aid;
+        if (info.cid > 0) {
+          this.videoParam.cid = info.cid;
+        }
+        this.likeCount = info.likeCount;
+        this.syncLikeText();
+        this.loading = false;
+        this.started = true;
+        const pos: number = this.player.positionMs;
+        const dur: number = this.player.durationMs;
+        if (pos > 0) {
+          this.positionRawMs = pos;
+          this.positionMs = pos;
+          this.lastShownSec = Math.floor(pos / 1000);
+        }
+        if (dur > 0) {
+          this.durationMs = dur;
+        }
+        this.playing = this.player.isPlaying;
+        // 画布重新挂上（attachSurface 见到 surfaceId 变了会按 positionMs 重建播放器）
+        this.waitForSurface();
+        this.loadAuthorStat(info.authorMid);
+        this.loadRecommendList(info.bvid);
+        this.loadLikeState();
+        this.loadDanmaku();
+        this.loadSubtitles();
+        this.loadSponsorSegments();
+        if (this.infoTabIndex === 1 && !this.commentLoaded) {
+          this.loadComments(true);
+        }
+        this.prefetchNextPortrait();
+      } catch (err) {
+        this.loading = false;
+        this.errorText = err instanceof Error ? err.message : '视频信息加载失败';
+        // 元数据拉不到也别把托管播放器晾着：直接按正常流程重新取流
+        this.handbackClaimed = false;
+        await this.loadDetail(undefined, false);
+      }
+      return;
+    }
     // 换视频（竖屏连播上滑 / 点推荐）：先把上一条的最终进度写进本机历史再重置
     this.recordHistory(Math.floor(this.positionRawMs / 1000));
     // V2.2.2 补充：除了「回退 / 前进」这两种连播导航，任何换片都让前进历史作废
@@ -2797,6 +2988,10 @@ export struct VideoPage {
     this.audioFallbackTried = false;
     this.videoFallbackTried = false;
     this.stallRecoveries = 0;
+    this.autoDownAttempts = 0;
+    this.autoDownQn = 0;
+    this.clearAutoDownTimer();
+    this.sbLastPos = -1;
     this.resetComments();
     // 换视频：弹幕列表 / 时钟 / 点赞态都属于上一条，先全部清掉再按新视频拉
     this.resetDanmaku();
@@ -2829,6 +3024,7 @@ export struct VideoPage {
         this.loadRecommendList(ready.bvid);
         this.loadLikeState();
         this.loadDanmaku();
+        this.loadSubtitles();
         this.loadSponsorSegments();
         if (this.infoTabIndex === 1 && !this.commentLoaded) {
           this.loadComments(true);
@@ -2859,6 +3055,7 @@ export struct VideoPage {
       this.loadRecommendList(info.bvid);
       this.loadLikeState();
       this.loadDanmaku();
+      this.loadSubtitles();
       // 连播 / 换集时若正停在评论版块，评论已随 resetComments 清空，这里补一次首屏
       if (this.infoTabIndex === 1 && !this.commentLoaded) {
         this.loadComments(true);
@@ -2876,7 +3073,8 @@ export struct VideoPage {
     const position: number = this.positionRawMs;
     try {
       const url: string = await VideoService.playUrl(
-        this.videoParam.bvid, this.videoParam.cid, this.videoParam.aid, this.prefs.quality);
+        this.videoParam.bvid, this.videoParam.cid, this.videoParam.aid, this.resolvePlayQn(),
+        this.tryLookEnabled());
       // V2.2.2 补充：setSource 后 prepared 尚未到达，直接 seek() 会被丢弃 → 先预设恢复位置
       if (position > 1000) {
         this.player.setRestorePosition(position);
@@ -2891,9 +3089,19 @@ export struct VideoPage {
     try {
       // V2.1.5：走 playSource —— 优先 DASH（视频轨 + 音轨），拿不到再回落单文件 mp4。
       // 之前一律单文件，服务端对未开大会员的账号基本只回 360P / 480P，设置里选 1080P 也没用。
+      const qn: number = this.resolvePlayQn();
+      this.activeQn = qn;
       const source: PlaySource = await VideoService.playSource(
-        this.videoParam.bvid, this.videoParam.cid, this.videoParam.aid, this.prefs.quality);
+        this.videoParam.bvid, this.videoParam.cid, this.videoParam.aid, qn, this.tryLookEnabled(),
+        this.prefs.audioPreferCodecs);
       console.info(`MuLiVideo playing source q=${source.quality}(${source.qualityText()}) audio=${source.audioUrl.length > 0}`);
+      // V2.3.0 起播埋点：对候选直链先做一次 TTFB 探测（失败不阻塞，只记日志）
+      if (source.url.length > 0) {
+        const ttfb: number = await probeMediaTtfb(source.url, 4000);
+        if (ttfb >= 0) {
+          PlayStartupTrace.noteTtfb(ttfb);
+        }
+      }
       await this.player.setSource(source.url, source.audioUrl);
       // XComponent 的 onLoad 在部分机型/时序下不触发，这里补一个兜底轮询
       this.waitForSurface();
@@ -2983,10 +3191,23 @@ export struct VideoPage {
 
   // ---------------- 空降助手（V2.2.1） ----------------
 
-  /** 空降开关 / 分类变化：重置跳过记录并按新配置重拉片段 */
+  /** 空降开关 / 配置 tick 变化：重新读取偏好，重置跳过记录并按新配置重拉片段 */
   private onSbPrefChanged(): void {
-    this.sbSkipped = new Set<string>();
-    this.loadSponsorSegments();
+    PlayerPrefs.load(this.context()).then((loaded: PlayerPrefs) => {
+      this.prefs = loaded;
+      this.sbSkipped = new Set<string>();
+      this.sbLastPos = -1;
+      this.loadSponsorSegments();
+    }).catch(() => {
+      this.sbSkipped = new Set<string>();
+      this.loadSponsorSegments();
+    });
+  }
+
+  /** 空降助手服务器地址（配置页可改，空值回落默认） */
+  private sbServer(): string {
+    const server: string = this.prefs.sbServer.trim();
+    return server.length > 0 ? server : SponsorBlockService.DEFAULT_SERVER;
   }
 
   /** 拉当前视频的空降片段：总开关关、无 cid 或接口失败都清空，不影响播放 */
@@ -2997,46 +3218,96 @@ export struct VideoPage {
       this.sponsorSegments = [];
       return;
     }
-    const enabled: Array<string> = PlayerPrefs.sbCategoryList(this.prefs.sbCategories);
-    if (enabled.length === 0) {
+    const modes: string = this.prefs.sbModes;
+    const cats: string = this.prefs.sbCategories;
+    const infos = SponsorCategory.all();
+    const allowedCats: Array<string> = [];
+    for (let i = 0; i < infos.length; i++) {
+      if (PlayerPrefs.sbMode(modes, cats, infos[i].key) !== 'off') {
+        allowedCats.push(infos[i].key);
+      }
+    }
+    if (allowedCats.length === 0) {
       this.sponsorSegments = [];
       return;
     }
-    SponsorBlockService.segments(bvid, cid).then((all: Array<SponsorSegment>) => {
-      // 旧视频的响应晚到：丢弃，防止把上个视频的片段套到当前进度上
-      if (this.videoParam.bvid !== bvid) {
-        return;
-      }
-      // 只保留可自动执行的动作：skip（跳过片段）与 poi（跳到精彩点）
-      this.sponsorSegments = all.filter((seg: SponsorSegment) =>
-        enabled.indexOf(seg.category) >= 0 &&
-        (seg.actionType === 'skip' || seg.actionType === 'poi' || seg.actionType.length === 0));
-    }).catch(() => {
-      // 失败静默：空降助手是补充信息
-    });
+    const minMs: number = Math.max(0, this.prefs.sbLimit) * 1000;
+    SponsorBlockService.segments(bvid, cid, this.sbServer(), this.prefs.sbUserId)
+      .then((all: Array<SponsorSegment>) => {
+        // 旧视频的响应晚到：丢弃，防止把上个视频的片段套到当前进度上
+        if (this.videoParam.bvid !== bvid) {
+          return;
+        }
+        // 只保留可执行的动作：skip（跳过）与 poi（跳到精彩点）；show/manual 也保留用于进度条图例
+        this.sponsorSegments = all.filter((seg: SponsorSegment) =>
+          allowedCats.indexOf(seg.category) >= 0 &&
+          (seg.endMs - seg.startMs) >= minMs &&
+          (seg.actionType === 'skip' || seg.actionType === 'poi' || seg.actionType.length === 0));
+        this.sbLastPos = -1;
+      }).catch(() => {
+        // 失败静默：空降助手是补充信息
+      });
   }
 
   /**
-   * 进度 tick 里的自动跳段：当前位置落在某片段内就 seek 到片段尾部。
-   * 每个片段一次会话只跳一次（用户手动拖回去不强行拽走）；跳过记一次社区上报。
+   * 进度 tick 里的自动跳段（P1-5 取优）。
+   * 按分类的跳过类型执行：always 每次进入都跳、once 只跳一次、manual 提示手动、
+   * show 只显示图例；另受最短片段、快进中间跳过、Toast 与跳过追踪开关控制。
    */
   private sbAutoSkip(positionMs: number): void {
     if (!this.sbEnabled || this.dragging || this.sponsorSegments.length === 0) {
       return;
     }
+    const prev: number = this.sbLastPos;
+    this.sbLastPos = positionMs;
+    const modes: string = this.prefs.sbModes;
+    const cats: string = this.prefs.sbCategories;
     for (let i = 0; i < this.sponsorSegments.length; i++) {
       const seg: SponsorSegment = this.sponsorSegments[i];
-      if (positionMs >= seg.startMs && positionMs < seg.endMs && !this.sbSkipped.has(seg.uuid)) {
-        this.sbSkipped.add(seg.uuid);
-        // poi（精彩看点）是「跳到该点看」，其余分类跳到片段尾部
-        const target: number = seg.actionType === 'poi' ? seg.startMs : seg.endMs;
-        this.player.seek(target);
-        this.danmakuClockPos = target;
-        this.danmakuClockAt = Date.now();
-        SponsorBlockService.reportViewed(seg.uuid);
-        this.toast(`空降助手：已跳过${SponsorCategory.shortTitle(seg.category)}片段`);
-        break;
+      if (positionMs < seg.startMs || positionMs >= seg.endMs) {
+        continue;
       }
+      const mode: string = PlayerPrefs.sbMode(modes, cats, seg.category);
+      if (mode === 'off' || mode === 'show') {
+        continue;
+      }
+      const key: string = seg.uuid.length > 0 ? seg.uuid : `${seg.category}:${seg.startMs}`;
+      if (mode === 'once' && this.sbSkipped.has(key)) {
+        continue;
+      }
+      // 自然播放进入：上一帧在片段起点前且相邻；否则视为拖动/定位直接落进片段中间
+      const naturalEntry: boolean = prev >= seg.startMs - 2000 && prev < seg.startMs;
+      if (mode === 'always' && this.sbLastSkipUuid === key && Date.now() - this.sbLastSkipAt < 1500) {
+        continue;
+      }
+      if (mode === 'manual') {
+        this.sbSkipped.add(key);
+        if (naturalEntry && this.prefs.sbToast) {
+          this.toast(`空降助手：检测到${SponsorCategory.shortTitle(seg.category)}片段，可拖动进度条跳过`);
+        }
+        continue;
+      }
+      if (!naturalEntry && !this.prefs.sbSkipWhenSeek) {
+        this.sbSkipped.add(key);
+        continue;
+      }
+      if (mode === 'once' || seg.actionType === 'poi') {
+        this.sbSkipped.add(key);
+      }
+      this.sbLastSkipUuid = key;
+      this.sbLastSkipAt = Date.now();
+      // poi（精彩看点）是「跳到该点看」，其余分类跳到片段尾部
+      const target: number = seg.actionType === 'poi' ? seg.startMs : seg.endMs;
+      this.player.seek(target);
+      this.danmakuClockPos = target;
+      this.danmakuClockAt = Date.now();
+      if (this.prefs.sbTrack) {
+        SponsorBlockService.reportViewed(seg.uuid, this.sbServer());
+      }
+      if (this.prefs.sbToast) {
+        this.toast(`空降助手：已跳过${SponsorCategory.shortTitle(seg.category)}片段`);
+      }
+      break;
     }
   }
 
@@ -3652,6 +3923,85 @@ export struct VideoPage {
   }
 
   /** 二分找第一条「时间严格大于 timeMs」的弹幕下标 */
+  /**
+   * CC 字幕（P0-3）：按当前视频拉字幕轨并取第一条可用字幕。
+   * 优先中文人工轨，其次非 AI 轨，最后才用 AI 轨；任何失败都静默。
+   */
+  private async loadSubtitles(): Promise<void> {
+    this.subtitleRequestKey = '';
+    this.subtitleItems = [];
+    this.subtitleText = '';
+    const cid: number = this.videoParam.cid;
+    if (!this.prefs.subtitleOn || cid <= 0) {
+      return;
+    }
+    const key: string = `${this.videoParam.bvid}#${cid}`;
+    this.subtitleRequestKey = key;
+    try {
+      const tracks: Array<SubtitleTrack> = await VideoService.subtitles(this.videoParam.bvid, cid, this.videoParam.aid);
+      if (this.subtitleRequestKey !== key) {
+        return;
+      }
+      const track: SubtitleTrack | null = VideoPage.pickSubtitleTrack(tracks);
+      if (track === null) {
+        return;
+      }
+      const items: Array<SubtitleItem> = await VideoService.subtitleItems(track);
+      if (this.subtitleRequestKey !== key) {
+        return;
+      }
+      this.subtitleItems = items;
+      this.syncSubtitle(this.positionRawMs);
+    } catch (err) {
+      console.warn(`MuLiVideo subtitle load failed: ${String(err)}`);
+    }
+  }
+
+  /** 选一条字幕轨：中文人工 > 非 AI > 中文 AI > 任意 */
+  private static pickSubtitleTrack(tracks: Array<SubtitleTrack>): SubtitleTrack | null {
+    if (tracks.length === 0) {
+      return null;
+    }
+    let nonAi: SubtitleTrack | null = null;
+    let zhAi: SubtitleTrack | null = null;
+    for (let i = 0; i < tracks.length; i++) {
+      const track: SubtitleTrack = tracks[i];
+      const lan: string = track.lan.toLowerCase();
+      const zh: boolean = lan.indexOf('zh') === 0;
+      if (!track.ai && zh) {
+        return track;
+      }
+      if (!track.ai && nonAi === null) {
+        nonAi = track;
+      }
+      if (track.ai && zh && zhAi === null) {
+        zhAi = track;
+      }
+    }
+    if (nonAi !== null) {
+      return nonAi;
+    }
+    if (zhAi !== null) {
+      return zhAi;
+    }
+    return tracks[0];
+  }
+
+  /** 让当前字幕句跟随播放进度；空字幕时只清一次状态，避免每个 tick 都触发重绘 */
+  private syncSubtitle(positionMs: number): void {
+    if (!this.prefs.subtitleOn || this.subtitleItems.length === 0) {
+      if (this.subtitleText.length > 0) {
+        this.subtitleText = '';
+      }
+      return;
+    }
+    const item: SubtitleItem | null = SubtitleParser.pick(this.subtitleItems, positionMs);
+    const next: string = item === null ? '' : item.text;
+    if (next !== this.subtitleText) {
+      this.subtitleText = next;
+    }
+  }
+
   private danmakuLowerBound(timeMs: number): number {
     let low: number = 0;
     let high: number = this.danmakuList.length;
@@ -4336,6 +4686,82 @@ export struct VideoPage {
     return out;
   }
 
+  /** 单条评论是否命中评论过滤（P1-7） */
+  private commentBlocked(item: VideoComment): boolean {
+    const tier: number = this.prefs.commentFilterTier;
+    const words: Array<string> = CommentFilterService.splitWords(this.prefs.commentFilterWords);
+    const names: Array<string> = CommentFilterService.splitWords(this.prefs.commentFilterNames);
+    if (CommentFilterService.nameHit(item.name, tier, names)) {
+      return true;
+    }
+    return CommentFilterService.textHit(item.message, tier, words);
+  }
+
+  /**
+   * 评论过滤（P1-7）：主评论按楼层规则处理，楼中楼按单条处理。
+   * subMode 0 只滤楼中楼（同步减少回复数）/ 1 任一子回复命中即隐藏整楼 / 2 不管楼中楼。
+   */
+  private filterComments(items: Array<VideoComment>, subList: boolean = false): Array<VideoComment> {
+    if (!this.prefs.commentFilterOn) {
+      return items;
+    }
+    if (subList) {
+      return items.filter((c: VideoComment) => !this.commentBlocked(c));
+    }
+    const subMode: number = this.prefs.commentFilterSub;
+    const out: Array<VideoComment> = [];
+    for (let i = 0; i < items.length; i++) {
+      const c: VideoComment = items[i];
+      if (this.commentBlocked(c)) {
+        continue;
+      }
+      if (subMode !== 2 && c.preview.length > 0) {
+        const kept: Array<VideoComment> = c.preview.filter((p: VideoComment) => !this.commentBlocked(p));
+        if (kept.length !== c.preview.length) {
+          if (subMode === 1) {
+            continue;
+          }
+          const removed: number = c.preview.length - kept.length;
+          c.preview = kept;
+          c.rcount = Math.max(0, c.rcount - removed);
+        }
+      }
+      out.push(c);
+    }
+    return out;
+  }
+
+  /** 评论过滤设置变化：重新读偏好并清空评论缓存立即重载 */
+  private onCommentFilterChanged(): void {
+    PlayerPrefs.load(this.context()).then((loaded: PlayerPrefs) => {
+      this.prefs = loaded;
+      this.applyCommentFilterChanged();
+    }).catch(() => {
+      this.applyCommentFilterChanged();
+    });
+  }
+
+  private applyCommentFilterChanged(): void {
+    this.collapseSub();
+    if (!this.commentLoaded) {
+      return;
+    }
+    this.commentCursor = '';
+    this.commentEnd = false;
+    this.commentPinned = [];
+    this.comments = [];
+    this.commentTotal = 0;
+    this.loadComments(true);
+  }
+
+  /** 播放器偏好变化（设置页改动）：重新读取偏好，后续起播 / 重载按新配置 */
+  private onPlayerPrefsChanged(): void {
+    PlayerPrefs.load(this.context()).then((loaded: PlayerPrefs) => {
+      this.prefs = loaded;
+    }).catch(() => {
+    });
+  }
+
   /** 从当前列表里摘掉一条（删除 / 删隐之后立刻生效，不必等刷新） */
   private dropCommentLocally(rpid: string, isSub: boolean): void {
     if (isSub) {
@@ -4385,7 +4811,11 @@ export struct VideoPage {
     // 预览先上，接口回来再覆盖；预览里父级昵称同样需要解析
     const preview: Array<VideoComment> = item.preview.slice();
     CommentService.resolveReplyTargets(preview, item);
-    this.subComments = preview;
+    const shown: Array<VideoComment> = this.filterComments(preview, true);
+    if (this.prefs.commentFilterOn && shown.length !== preview.length) {
+      this.subTotal = Math.max(0, this.subTotal - (preview.length - shown.length));
+    }
+    this.subComments = shown;
     this.loadSub(true);
   }
 
@@ -4406,8 +4836,8 @@ export struct VideoPage {
       if (this.subRoot !== rootRpid) {
         return;
       }
-      const items: Array<VideoComment> = this.filterHidden(
-        CommentService.markUpper(feed.items, this.detail.authorMid));
+      const items: Array<VideoComment> = this.filterComments(this.filterHidden(
+        CommentService.markUpper(feed.items, this.detail.authorMid)), true);
       // 父评论可能在上一条楼层或更后面，这里把本楼层已知的 rpid -> 昵称补全
       const root: VideoComment | undefined = this.comments.find((c: VideoComment) => c.rpid === rootRpid);
       if (root !== undefined) {
@@ -4810,8 +5240,9 @@ export struct VideoPage {
     try {
       const feed: CommentFeed = await CommentService.list(
         this.detail.aid, this.commentSort, reset ? '' : this.commentCursor);
-      const items: Array<VideoComment> = this.filterHidden(
-        CommentService.markUpper(feed.items, this.detail.authorMid));
+      const items: Array<VideoComment> = this.filterComments(this.filterHidden(
+        CommentService.markUpper(feed.items, this.detail.authorMid)));
+      // 置顶评论保留（不被品牌词过滤误伤）
       const pinnedItems: Array<VideoComment> = this.filterHidden(
         CommentService.markUpper(feed.pinned, this.detail.authorMid));
       if (reset) {
@@ -4926,6 +5357,12 @@ export struct VideoPage {
       return;
     }
     this.player.attachSurface(surfaceId);
+    // P0-4：画面已重新挂上，静帧兜底退场
+    this.restoringStill = '';
+    // P0-4：若是「小窗还原」认领回的播放器，画面挂上即交接完成，托管方据此解除登记
+    if (PiPHost.holderPage() === this.pipPageId) {
+      PiPHost.onPageSurfaceRecreated(this.pipPageId);
+    }
   }
 
   /** 兜底：每 100ms 试取一次 surfaceId，最多 30 次（约 3 秒） */
@@ -4938,6 +5375,9 @@ export struct VideoPage {
       const surfaceId: string = this.xController.getXComponentSurfaceId();
       if (surfaceId.length > 0) {
         this.player.attachSurface(surfaceId);
+        if (PiPHost.holderPage() === this.pipPageId) {
+          PiPHost.onPageSurfaceRecreated(this.pipPageId);
+        }
       } else {
         this.waitForSurface();
       }
@@ -5389,14 +5829,17 @@ export struct VideoPage {
       const manager: audio.AudioManager = audio.getAudioManager();
       const maxVolume: number = await manager.getMaxVolume(audio.AudioVolumeType.MEDIA);
       const ceiling: number = maxVolume > 0 ? maxVolume : 15;
-      const volume: number = Math.max(0, Math.min(ceiling,
-        Math.round(this.startVolume - dy / 500 * ceiling)));
+      // V2.2.4 补充 P2-3：音频设置「最高音量」限制手势可达到的系统媒体音量上限
+      const capPct: number = Math.max(20, Math.min(100, this.prefs.audioMaxVolume));
+      const limit: number = Math.max(1, Math.round(ceiling * capPct / 100));
+      const volume: number = Math.max(0, Math.min(limit,
+        Math.round(this.startVolume - dy / 500 * limit)));
       try {
         await manager.setVolume(audio.AudioVolumeType.MEDIA, volume);
       } catch (err) {
         // 忽略
       }
-      this.showHud(`音量 ${volume}/${ceiling}`);
+      this.showHud(`音量 ${volume}/${limit}`);
     }
   }
 
@@ -5658,7 +6101,8 @@ export struct VideoPage {
         return;
       }
       const useCid: number = cid > 0 ? cid : info.cid;
-      const source: PlaySource = await VideoService.playSource(info.bvid, useCid, info.aid, this.prefs.quality);
+      const source: PlaySource = await VideoService.playSource(info.bvid, useCid, info.aid,
+        this.resolvePlayQn(), this.tryLookEnabled(), this.prefs.audioPreferCodecs);
       if (source.url.length === 0) {
         return;
       }
@@ -5915,6 +6359,15 @@ export struct VideoPage {
       // 设置面板里重新打开：之前关着时没拉列表，这里补一次
       if (value === true && this.danmakuList.length === 0 && this.videoParam.cid > 0) {
         this.loadDanmaku();
+      }
+    } else if (key === 'subtitleOn') {
+      // 设置面板里开关字幕：打开就现拉，关掉立刻清屏
+      if (value === true) {
+        this.loadSubtitles();
+      } else {
+        this.subtitleRequestKey = '';
+        this.subtitleItems = [];
+        this.subtitleText = '';
       }
     } else if (key === 'filterRecommend') {
       // 过滤词改了：下方推荐与结束态推荐卡都按新词重拉
@@ -6229,12 +6682,23 @@ export struct VideoPage {
                 this.onSurfaceReady();
               })
 
+            // P0-4：还原 / 切换时画布重挂的瞬间先铺最近一帧，避免黑屏
+            if (this.restoringStill.length > 0) {
+              Image(this.restoringStill)
+                .width('100%')
+                .height('100%')
+                .objectFit(ImageFit.Contain)
+                .alt($r('app.color.bg_field'))
+                .draggable(false)
+            }
+
             // 画布首帧之前用封面占位，避免黑屏。
             // 这里用 Contain 而不是 Cover：b 站封面多是 16:10，Cover 会上下裁掉一截，
             // 叠在底部工具行上方时看起来就像「视频被白条盖住了」。
             // V2.2.3：手动起播等待态（已 prepared 但用户还没点播放）没有首帧，继续用封面占位，
             // 用户点了播放才让位给画布。
-            if (!this.started || this.manualPending || this.playError.length > 0) {
+            if (this.restoringStill.length === 0 &&
+              (!this.started || this.manualPending || this.playError.length > 0)) {
               Image(this.detail.cover)
                 .width('100%')
                 .height('100%')
@@ -6290,6 +6754,32 @@ export struct VideoPage {
               .height('100%')
               .justifyContent(FlexAlign.Center)
               .backgroundColor($r('app.color.scrim'))
+            }
+
+            // CC 字幕（P0-3）：贴画面底部显示，控制条出现时上移避开；不拦截手势
+            if (this.subtitleText.length > 0) {
+              Column() {
+                Text(this.subtitleText)
+                  .fontSize(16)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('app.color.text_on_media'))
+                  .textAlign(TextAlign.Center)
+                  .lineHeight(22)
+                  .maxLines(3)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                  .backgroundColor($r('app.color.scrim'))
+                  .borderRadius(6)
+              }
+              .width('100%')
+              .height('100%')
+              .justifyContent(FlexAlign.End)
+              .padding({
+                left: 16,
+                right: 16,
+                bottom: this.controlsVisible && !this.portraitMode ? PLAYER_CTRL_HEIGHT + 22 : 14
+              })
+              .hitTestBehavior(HitTestMode.None)
             }
           }
           .width('100%')

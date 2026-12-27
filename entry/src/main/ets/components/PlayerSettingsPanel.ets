@@ -293,6 +293,9 @@ export struct PlayerSettingsPanel {
             case 'danmakuOn':
               this.prefs.danmakuOn = value;
               break;
+            case 'subtitleOn':
+              this.prefs.subtitleOn = value;
+              break;
             default:
               break;
           }
@@ -598,6 +601,7 @@ export struct PlayerSettingsPanel {
 
       this.sectionTitle('弹幕设置')
       this.toggleRow('显示弹幕', '关闭后不再拉取与绘制弹幕，只播放画面', 'danmakuOn', this.prefs.danmakuOn)
+      this.toggleRow('显示字幕', '自动加载视频 CC 字幕并跟随进度显示，优先中文轨', 'subtitleOn', this.prefs.subtitleOn)
       this.filterRow('视频弹幕过滤', '命中关键词的弹幕不会显示')
       this.menuRow('显示区域', 'danmakuArea', PlayerPrefs.RATIO_LABELS,
         '弹幕占画面高度的比例，越小越不挡画面')

@@ -1,4 +1,6 @@
 import { BiliHttp, J } from './BiliHttp';
+import { WbiSign } from './WbiSign';
+import { SubtitleParser, SubtitleItem, SubtitleTrack } from './SubtitleService';
 import { AuthorStat, SeasonEpisode, VideoDetail, VideoSeason } from '../model/BiliModels';
 import { shortCount, pubTimeText } from '../common/Format';
 
@@ -50,6 +52,11 @@ export class PlaySource {
 }
 
 export class VideoService {
+  /** 字幕轨列表缓存：按 bvid#cid 去重 60s，避免反复进播放页重复请求 player/v2 */
+  private static readonly SUBTITLE_CACHE_MS: number = 60000;
+  private static subtitleCache: Map<string, Array<SubtitleTrack>> = new Map<string, Array<SubtitleTrack>>();
+  private static subtitleCacheAt: Map<string, number> = new Map<string, number>();
+
   /** 视频详情（标题 / 播放量 / 简介 / UP 主） */
   static async detail(bvid: string, aid: number): Promise<VideoDetail> {
     const query: Record<string, string> = {};
@@ -185,22 +192,23 @@ export class VideoService {
    * 1) 先按 fnval=4048 要 DASH，按用户选的档位挑视频轨（AVC 优先，避开 AV1）与最高码率音轨；
    * 2) DASH 拿不到（老稿件 / 该稿件只有 mp4）再回落到原来的单文件三档，至少能播。
    */
-  static async playSource(bvid: string, cid: number, aid: number, qn: number = 0): Promise<PlaySource> {
+  static async playSource(bvid: string, cid: number, aid: number, qn: number = 0,
+    tryLook: boolean = false, preferCodec: number = 0): Promise<PlaySource> {
     if (cid <= 0) {
       throw new Error('缺少分 P 信息，无法获取播放地址');
     }
-    const dash: PlaySource | null = await VideoService.dashSource(bvid, cid, aid, qn);
+    const dash: PlaySource | null = await VideoService.dashSource(bvid, cid, aid, qn, tryLook, preferCodec);
     if (dash !== null) {
       return dash;
     }
     const source: PlaySource = new PlaySource();
-    source.url = await VideoService.playUrl(bvid, cid, aid, qn);
+    source.url = await VideoService.playUrl(bvid, cid, aid, qn, tryLook);
     return source;
   }
 
   /** DASH 取流：拿不到（无 dash / 接口拒绝）返回 null，交给单文件分支兜底 */
   private static async dashSource(bvid: string, cid: number, aid: number,
-    qn: number): Promise<PlaySource | null> {
+    qn: number, tryLook: boolean = false, preferCodec: number = 0): Promise<PlaySource | null> {
     const query: Record<string, string> = {};
     if (bvid.length > 0) {
       query['bvid'] = bvid;
@@ -209,6 +217,9 @@ export class VideoService {
     }
     query['cid'] = `${cid}`;
     query['qn'] = `${qn > 0 ? qn : 80}`;
+    if (tryLook) {
+      query['try_look'] = '1';
+    }
     // 4048 = DASH + 4K + HDR + 杜比音频等全量能力位；fourk=1 才允许 4K / 1080P+
     query['fnval'] = '4048';
     query['fnver'] = '0';
@@ -231,7 +242,8 @@ export class VideoService {
     if (Object.keys(dash).length === 0) {
       return null;
     }
-    const video: Record<string, Object> | null = VideoService.pickVideoTrack(J.arr(dash, 'video'), qn);
+    const video: Record<string, Object> | null =
+      VideoService.pickVideoTrack(J.arr(dash, 'video'), qn, preferCodec);
     if (video === null) {
       return null;
     }
@@ -256,7 +268,8 @@ export class VideoService {
    * 同档内 AVC(7) > HEVC(12) > 其它，AV1(13) 直接跳过 ——
    * 很多机型对 AV1 只有软解，1080P 会直接卡成幻灯片，比清晰度更影响观感。
    */
-  private static pickVideoTrack(tracks: Array<Object>, qn: number): Record<string, Object> | null {
+  private static pickVideoTrack(tracks: Array<Object>, qn: number,
+    preferCodec: number = 0): Record<string, Object> | null {
     const ceiling: number = qn > 0 ? qn : 80;
     let best: Record<string, Object> | null = null;
     let bestScore: number = -1;
@@ -268,7 +281,13 @@ export class VideoService {
         continue;
       }
       let bonus: number = 0;
-      if (codec === 7) {
+      if (preferCodec === 1) {
+        // 音频设置-首选编码：AVC 优先
+        bonus = codec === 7 ? 6 : 1;
+      } else if (preferCodec === 2) {
+        // 音频设置-首选编码：HEVC 优先
+        bonus = codec === 12 ? 6 : 1;
+      } else if (codec === 7) {
         bonus = 3;
       } else if (codec === 12) {
         bonus = 2;
@@ -324,7 +343,8 @@ export class VideoService {
    * 3) pc + fnval=0：旧版 durl 分支，只在低清晰度下可用，作为最后兜底。
    * 三档都拿不到时，把服务端最后一次的提示原样抛出去，不再统一显示「暂无地址」。
    */
-  static async playUrl(bvid: string, cid: number, aid: number, qn: number = 0): Promise<string> {
+  static async playUrl(bvid: string, cid: number, aid: number, qn: number = 0,
+    tryLook: boolean = false): Promise<string> {
     if (cid <= 0) {
       throw new Error('缺少分 P 信息，无法获取播放地址');
     }
@@ -335,6 +355,9 @@ export class VideoService {
       base['avid'] = `${aid}`;
     }
     base['cid'] = `${cid}`;
+    if (tryLook) {
+      base['try_look'] = '1';
+    }
     const attempts: Array<Record<string, string>> = [
       {
         'qn': qn > 0 ? `${qn}` : '80',
@@ -472,6 +495,69 @@ export class VideoService {
     const data: Record<string, Object> = J.obj(body, 'data');
     const video: number = J.num(data, 'video');
     return video > 0 ? shortCount(video) : '';
+  }
+
+  /**
+   * 字幕轨列表（P0-3 的一半，对照 Pilink SubtitleSource）。
+   *
+   * 走 wbi 签名的 /x/player/v2：未登录通常返回空数组，字幕属于锦上添花，
+   * 任何失败都返回空数组，不向播放链路抛错。
+   */
+  static async subtitles(bvid: string, cid: number, aid: number): Promise<Array<SubtitleTrack>> {
+    const tracks: Array<SubtitleTrack> = [];
+    if (cid <= 0) {
+      return tracks;
+    }
+    const cacheKey: string = `${bvid}#${cid}`;
+    const cachedAt: number | undefined = VideoService.subtitleCacheAt.get(cacheKey);
+    if (cachedAt !== undefined && Date.now() - cachedAt < VideoService.SUBTITLE_CACHE_MS) {
+      const cached: Array<SubtitleTrack> | undefined = VideoService.subtitleCache.get(cacheKey);
+      if (cached !== undefined) {
+        return cached;
+      }
+    }
+    try {
+      const params: Record<string, string> = {};
+      if (bvid.length > 0) {
+        params['bvid'] = bvid;
+      } else {
+        params['aid'] = `${aid}`;
+      }
+      params['cid'] = `${cid}`;
+      const query: Record<string, string> = await WbiSign.signQuery(params);
+      const body: Record<string, Object> = await BiliHttp.getJson(BiliHttp.API_HOST,
+        '/x/player/v2', query, 'https://www.bilibili.com/');
+      const data: Record<string, Object> = J.obj(body, 'data');
+      const subtitle: Record<string, Object> = J.obj(data, 'subtitle');
+      const list: Array<Object> = J.arr(subtitle, 'subtitles');
+      for (let i = 0; i < list.length; i++) {
+        const raw: Record<string, Object> = list[i] as Record<string, Object>;
+        const lan: string = J.str(raw, 'lan');
+        const url: string = SubtitleParser.normalizeUrl(J.str(raw, 'subtitle_url'));
+        if (lan.length === 0 || url.length === 0) {
+          continue;
+        }
+        tracks.push({
+          lan: lan,
+          lanDoc: J.str(raw, 'lan_doc'),
+          url: url,
+          ai: SubtitleParser.isAiLan(lan)
+        });
+      }
+    } catch (err) {
+      console.warn(`${TAG} subtitles failed: ${String(err)}`);
+    }
+    VideoService.subtitleCache.set(cacheKey, tracks);
+    VideoService.subtitleCacheAt.set(cacheKey, Date.now());
+    return tracks;
+  }
+
+  /**
+   * 取一条字幕轨的字幕条目；失败返回空数组。
+   */
+  static async subtitleItems(track: SubtitleTrack): Promise<Array<SubtitleItem>> {
+    const text: string = await BiliHttp.getUrlText(track.url);
+    return SubtitleParser.parse(text);
   }
 
   private static hostOf(url: string): string {

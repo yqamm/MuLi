@@ -1,7 +1,7 @@
 import { BreakpointObserver } from '../common/BreakpointObserver';
 import { common } from '@kit.AbilityKit';
 import { MaterialScope } from '../common/Materials';
-import { NAV_ID } from '../common/AppNav';
+import { NAV_ID, pushParamPage } from '../common/AppNav';
 import { CardMenuBus, CardMenuSpec } from '../common/CardMenuBus';
 import { VideoActionMenu, MENU_BOX_ID } from '../components/VideoActionMenu';
 import {
@@ -29,6 +29,10 @@ import { SettingsPage } from './SettingsPage';
 import {
   SECTION_APPEARANCE, SECTION_PLAYER, SECTION_SECTIONS, SECTION_ACCESSIBILITY, SettingsDetailPage
 } from './SettingsDetailPage';
+import { SettingsAudioPage } from './SettingsAudioPage';
+import { SettingsCommentFilterPage } from './SettingsCommentFilterPage';
+import { BlacklistPage } from './BlacklistPage';
+import { SponsorBlockPage } from './SponsorBlockPage';
 import { UserRoutePage } from './UserRoutePage';
 import { UserSearchPage } from './UserSearchPage';
 import { VideoPage } from './VideoPage';
@@ -36,6 +40,7 @@ import { AuthService } from '../services/AuthService';
 import { KEY_MSG_UNREAD, MessageService } from '../services/MessageService';
 import { MSG_KIND_REPLY, MsgOpenParam } from '../model/MsgModels';
 import { AppPrefs } from '../services/AppPrefs';
+import { PiPHost } from '../services/PiPHost';
 import { ScrollSignal } from '../common/ScrollSignal';
 import { UserOpenParam, UserProfile, UserSearchParam, VideoOpenParam, FavFolderOpenParam,
   RelationOpenParam } from '../model/BiliModels';
@@ -127,6 +132,10 @@ struct Index {
   aboutToAppear(): void {
     CardMenuBus.bind((spec: CardMenuSpec | null, on: boolean) => {
       this.applyMenu(spec, on);
+    });
+    // P0-4：小窗托管方点「还原」时，由导航宿主按 bvid 压回一个新的播放页
+    PiPHost.setRestoreNavigator((param: VideoOpenParam) => {
+      pushParamPage(this.pathStack, 'video', param);
     });
     this.materialLevel = MaterialScope.detectLevel();
     this.materialType = MaterialScope.detectType();
@@ -230,6 +239,7 @@ struct Index {
 
   aboutToDisappear(): void {
     CardMenuBus.unbind();
+    PiPHost.setRestoreNavigator(null);
     if (this.bpObserver !== undefined) {
       this.bpObserver.unregister();
       this.bpObserver = undefined;
@@ -740,6 +750,14 @@ struct Index {
       SettingsDetailPage({ pathStack: this.pathStack, section: SECTION_SECTIONS })
     } else if (name === 'settings_accessibility') {
       SettingsDetailPage({ pathStack: this.pathStack, section: SECTION_ACCESSIBILITY })
+    } else if (name === 'settings_audio') {
+      SettingsAudioPage({ pathStack: this.pathStack })
+    } else if (name === 'settings_comment_filter') {
+      SettingsCommentFilterPage({ pathStack: this.pathStack })
+    } else if (name === 'settings_blacklist') {
+      BlacklistPage({ pathStack: this.pathStack })
+    } else if (name === 'settings_sponsorblock') {
+      SponsorBlockPage({ pathStack: this.pathStack })
     } else if (name === 'user') {
       UserRoutePage({
         pathStack: this.pathStack, mid: this.midOf(param), topInset: this.topInset, statusBarH: this.statusBarH
