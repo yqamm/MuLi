@@ -1,5 +1,6 @@
 import { emptyLiveCard, LiveCard } from '../model/BiliModels';
 import { PAGE_PADDING } from '../common/DesignSpec';
+import { AppPrefs } from '../services/AppPrefs';
 
 /**
  * 直播卡片：封面（16:10）+ 左上角「直播中」标识 + 左下角人气 + 标题 + 主播行。
@@ -8,8 +9,87 @@ import { PAGE_PADDING } from '../common/DesignSpec';
 @Component
 export struct LiveCardView {
   @Prop card: LiveCard = emptyLiveCard();
+  /** 条目入场特效（V2.2.4 补充）：0 关闭 / 1 淡入上浮 / 2 缩放淡入 */
+  @StorageLink(AppPrefs.KEY_ENTRY_ANIM) @Watch('onEntryAnimPref') entryAnim: number = 0;
+  @State enterOpacity: number = 1;
+  @State enterOffsetY: number = 0;
+  @State enterScale: number = 1;
+  /** 卡片当前是否在可视区内（进入可视区时重放入场特效） */
+  private entryShown: boolean = false;
+  /** 已排队的动画首帧等待中，避免重复触发 */
+  private entryAnimPending: boolean = false;
   onCardTap: (card: LiveCard) => void = () => {
   };
+
+  aboutToAppear(): void {
+    this.applyEntryInitial();
+  }
+
+  /** 按当前设置把卡片置为入场初态 */
+  private applyEntryInitial(): void {
+    if (this.entryAnim === 1) {
+      this.enterOpacity = 0;
+      this.enterOffsetY = 14;
+      this.enterScale = 1;
+    } else if (this.entryAnim === 2) {
+      this.enterOpacity = 0;
+      this.enterOffsetY = 0;
+      this.enterScale = 0.94;
+    } else {
+      this.enterOpacity = 1;
+      this.enterOffsetY = 0;
+      this.enterScale = 1;
+    }
+  }
+
+  private startEntryAnim(): void {
+    if (this.entryAnim === 0) {
+      return;
+    }
+    if (this.enterOpacity === 1 && this.enterOffsetY === 0 && this.enterScale === 1) {
+      return;
+    }
+    if (this.entryAnimPending) {
+      return;
+    }
+    this.entryAnimPending = true;
+    // 先让初态落到帧上，下一帧再补间，否则初值与动画在同一帧会看不到过渡
+    setTimeout(() => {
+      this.entryAnimPending = false;
+      if (this.entryAnim === 0) {
+        this.applyEntryInitial();
+        return;
+      }
+      this.getUIContext().animateTo({ duration: 280, curve: Curve.EaseOut }, () => {
+        this.enterOpacity = 1;
+        this.enterOffsetY = 0;
+        this.enterScale = 1;
+      });
+    }, 16);
+  }
+
+  /** 设置变化：重置到新特效初态；卡片当前可见时立即重放 */
+  private onEntryAnimPref(): void {
+    this.entryAnimPending = false;
+    this.applyEntryInitial();
+    if (this.entryShown) {
+      this.startEntryAnim();
+    }
+  }
+
+  /** 可视区变化：进入可视区时播放入场特效，离开时复位以便下次重新进入再播 */
+  private onEntryVisible(visible: boolean): void {
+    if (visible) {
+      if (this.entryShown) {
+        return;
+      }
+      this.entryShown = true;
+      this.applyEntryInitial();
+      this.startEntryAnim();
+    } else {
+      this.entryShown = false;
+    }
+  }
 
   build() {
     Column() {
@@ -105,6 +185,16 @@ export struct LiveCardView {
     .padding({ left: PAGE_PADDING, right: PAGE_PADDING })
     .margin({ bottom: 16 })
     .alignItems(HorizontalAlign.Start)
+    .opacity(this.enterOpacity)
+    .translate({ y: this.enterOffsetY })
+    .scale({ x: this.enterScale, y: this.enterScale })
+    .onVisibleAreaChange([0.0, 0.05], (isExpanding: boolean, currentRatio: number) => {
+      if (isExpanding && currentRatio > 0) {
+        this.onEntryVisible(true);
+      } else if (!isExpanding && currentRatio <= 0.0) {
+        this.onEntryVisible(false);
+      }
+    })
     .onClick(() => {
       this.onCardTap(this.card);
     })

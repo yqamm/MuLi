@@ -17,7 +17,7 @@ import { RecommendProfile } from '../services/RecommendProfile';
 import { PlayerPrefs } from '../services/PlayerPrefs';
 import { SponsorBlockService, SponsorSegment, SponsorCategory } from '../services/SponsorBlockService';
 import {
-  CommentEmote, CommentFeed, CommentPicture, CommentService, SubReplyFeed, VideoComment
+  CommentEmote, CommentEmotePackage, CommentFeed, CommentPicture, CommentService, SubReplyFeed, VideoComment
 } from '../services/CommentService';
 import { DanmakuItem, DanmakuService } from '../services/DanmakuService';
 import { CommentImageService, COMMENT_PICTURE_MAX } from '../services/CommentImageService';
@@ -43,6 +43,7 @@ import { LevelBadge } from '../components/LevelBadge';
 import { PlayerSettingsPanel } from '../components/PlayerSettingsPanel';
 import { VideoStats } from '../components/VideoStats';
 import { AppPrefs } from '../services/AppPrefs';
+import { HoldingHandService } from '../services/HoldingHandService';
 import { NAV_ID, pushParamPage } from '../common/AppNav';
 import { WebLinkParam } from './WebLinkPage';
 import { PiPWindow } from '@kit.ArkUI';
@@ -413,9 +414,12 @@ export struct VideoPage {
   @State topInset: number = 0;
   /** 输入卡下方的工具面板：'' = 收起，'emoji' = 表情 */
   @State composerPanel: string = '';
-  /** 表情面板数据（`[doge]` → 图片），首次打开表情面板时拉一次 */
-  @State composerEmotes: Array<CommentEmote> = [];
+  /** 表情面板数据：按表情包分组（每次打开面板都刷新，避免只加载到一部分旧数据） */
+  @State composerPackages: Array<CommentEmotePackage> = [];
+  /** 当前选中的表情包下标 */
+  @State composerPkgIndex: number = 0;
   @State composerEmotesLoading: boolean = false;
+  @State composerEmotesError: boolean = false;
   /** 编辑器当前选区，插入表情 / @ 时按光标位置拼接 */
   @State selStart: number = -1;
   @State selEnd: number = -1;
@@ -493,6 +497,9 @@ export struct VideoPage {
    */
   @StorageLink(AppPrefs.KEY_BRIEF_AUTO_EXPAND) briefAutoExpand: boolean = false;
   @StorageLink(AppPrefs.KEY_BRIEF_COPY) briefCopy: boolean = true;
+  /** 智感握持（V2.2.4 补充）：当前握持侧与总开关，决定评论悬浮钮/回复入口落在哪一侧 */
+  @StorageLink(HoldingHandService.KEY_HOLD_SIDE) @Watch('onHoldSideChanged') holdSide: string = 'right';
+  @StorageLink(AppPrefs.KEY_HOLDING_HAND) holdingHand: boolean = false;
   /** 视频自动播放（V2.2.3，我的 - 设置 - 播放设置）：关闭时进视频停在封面等用户手动点播放 */
   @StorageLink(AppPrefs.KEY_AUTO_PLAY) @Watch('onAutoPlayPrefChanged') autoPlay: boolean = false;
   /** 移动网络下允许播放（V2.2.3 二次补充）：默认关闭 */
@@ -4927,7 +4934,8 @@ export struct VideoPage {
     }
     this.composerPanel = panel;
     if (panel === 'emoji') {
-      this.loadComposerEmotes();
+      // 每次打开表情面板都重新拉取完整表情包（不再只拉一次缓存）
+      this.loadComposerEmotes(true);
     }
     try {
       this.getUIContext().getFocusController().clearFocus();
@@ -4936,22 +4944,47 @@ export struct VideoPage {
     }
   }
 
-  /** 拉一次表情面板数据（图片版）；拿到空列表就保持 `[文字]` 兜底 */
-  private async loadComposerEmotes(): Promise<void> {
-    if (this.composerEmotesLoading || this.composerEmotes.length > 0) {
+  /**
+   * 拉取表情面板数据（按表情包分组）。
+   * force=true 时即使已有数据也重新请求（每次打开面板 / 点刷新）；
+   * 请求失败时若已有旧数据则继续展示旧数据，不把已有表情清空。
+   */
+  private async loadComposerEmotes(force: boolean = false): Promise<void> {
+    if (this.composerEmotesLoading) {
+      return;
+    }
+    if (!force && this.composerPackages.length > 0) {
       return;
     }
     this.composerEmotesLoading = true;
+    this.composerEmotesError = false;
     try {
-      const list: Array<CommentEmote> = await CommentService.emotePanel();
+      const list: Array<CommentEmotePackage> = await CommentService.emotePanel();
       if (list.length > 0) {
-        this.composerEmotes = list;
+        this.composerPackages = list;
+        if (this.composerPkgIndex >= list.length) {
+          this.composerPkgIndex = 0;
+        }
+      } else if (this.composerPackages.length === 0) {
+        this.composerEmotesError = true;
       }
     } catch (err) {
-      // 面板接口偶发失败无妨，保留文字兜底
+      if (this.composerPackages.length === 0) {
+        this.composerEmotesError = true;
+      }
     } finally {
       this.composerEmotesLoading = false;
     }
+  }
+
+  /** 当前选中的表情包（下标越界时退回第一个） */
+  private currentEmotePackage(): CommentEmotePackage | null {
+    if (this.composerPackages.length === 0) {
+      return null;
+    }
+    const idx: number = this.composerPkgIndex >= 0 && this.composerPkgIndex < this.composerPackages.length
+      ? this.composerPkgIndex : 0;
+    return this.composerPackages[idx];
   }
 
   /** 按光标位置插入片段（表情），没有光标就追加到末尾 */
@@ -9090,6 +9123,9 @@ export struct VideoPage {
           this.commentPictures(item)
 
           Row({ space: 16 }) {
+            if (this.isCommentThumbLeft()) {
+              this.commentReplyEntry(item.rpid, '', item.name, 11, $r('app.color.text_tertiary'))
+            }
             Text(item.timeText())
               .fontSize(11)
               .fontColor($r('app.color.text_tertiary'))
@@ -9123,13 +9159,10 @@ export struct VideoPage {
                 this.toggleSub(item);
               })
             }
-            Text('回复')
-              .fontSize(11)
-              .fontColor($r('app.color.text_tertiary'))
-              .onClick(() => {
-                this.openComposer(item.rpid, '', item.name);
-              })
             Blank()
+            if (!this.isCommentThumbLeft()) {
+              this.commentReplyEntry(item.rpid, '', item.name, 11, $r('app.color.text_tertiary'))
+            }
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
@@ -9338,6 +9371,9 @@ export struct VideoPage {
         this.commentPictures(sub)
 
         Row({ space: 14 }) {
+          if (this.isCommentThumbLeft()) {
+            this.commentReplyEntry(root.rpid, sub.rpid, sub.name, 10, $r('app.color.text_secondary'))
+          }
           Text(sub.timeText())
             .fontSize(10)
             .fontColor($r('app.color.text_tertiary'))
@@ -9355,12 +9391,10 @@ export struct VideoPage {
           .onClick(() => {
             this.toggleCommentLike(sub, true);
           })
-          Text('回复')
-            .fontSize(10)
-            .fontColor($r('app.color.text_secondary'))
-            .onClick(() => {
-              this.openComposer(root.rpid, sub.rpid, sub.name);
-            })
+          Blank()
+          if (!this.isCommentThumbLeft()) {
+            this.commentReplyEntry(root.rpid, sub.rpid, sub.name, 10, $r('app.color.text_secondary'))
+          }
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -9382,10 +9416,41 @@ export struct VideoPage {
       }))
   }
 
-  /** 评论版块：头部 + 列表（下拉刷新 / 滚到底自动续页）+ 右下角发评论悬浮键 */
+  /** 智感握持换边监听（V2.2.4 补充）：切换后仅重排评论入口，无需重拉数据 */
+  onHoldSideChanged(): void {
+  }
+
+  /** 评论「评」悬浮钮与回复入口是否换到左侧（仅竖屏 + 智感握持开启 + 左手握持） */
+  private isCommentThumbLeft(): boolean {
+    if (!this.holdingHand || this.holdSide !== 'left' || this.fullscreen) {
+      return false;
+    }
+    try {
+      const d = display.getDefaultDisplaySync();
+      if (d.width > d.height) {
+        return false;
+      }
+    } catch (e) {
+      // 取不到屏幕信息时按竖屏处理
+    }
+    return true;
+  }
+
+  /** 评论行/子回复的「回复」入口（位置随智感握持换边） */
+  @Builder
+  commentReplyEntry(rpid: string, parentRpid: string, name: string, fontSize: number, color: ResourceColor) {
+    Text('回复')
+      .fontSize(fontSize)
+      .fontColor(color)
+      .onClick(() => {
+        this.openComposer(rpid, parentRpid, name);
+      })
+  }
+
+  /** 评论版块：头部 + 列表（下拉刷新 / 滚到底自动续页）+ 发评论悬浮键（右下角，智感握持可换左侧） */
   @Builder
   commentsBlock() {
-    Stack({ alignContent: Alignment.BottomEnd }) {
+    Stack({ alignContent: this.isCommentThumbLeft() ? Alignment.BottomStart : Alignment.BottomEnd }) {
       // 下拉刷新：松手后从第一页重拉（排序不变），转圈由 commentRefreshing 控制
       Refresh({ refreshing: $$this.commentRefreshing }) {
         List({ scroller: this.commentScroller }) {
@@ -9474,7 +9539,7 @@ export struct VideoPage {
       .backgroundColor($r('app.color.bg_card'))
       .borderRadius(22)
       .shadow({ radius: 10, color: $r('app.color.shadow_soft'), offsetY: 2 })
-      .margin({ right: 16, bottom: 96 })
+      .margin({ left: 16, right: 16, bottom: 96 })
       .onClick(() => {
         this.openComposer('', '', '');
       })
@@ -9591,45 +9656,154 @@ export struct VideoPage {
     }
   }
 
-  /** 输入卡下方的面板：表情，点选后按光标插入文本（V2.1.9：取消 @ 候选面板） */
+  /** 输入卡下方的面板：按表情包分 Tab 展示，点选后按光标插入文本 */
   @Builder
   composerPanelArea() {
-    Scroll() {
-      Flex({ wrap: FlexWrap.Wrap }) {
-        if (this.composerEmotes.length > 0) {
-          // 图片版表情：接口 / 评论里拿到的地址，点一下插入 `[名称]`
-          ForEach(this.composerEmotes, (em: CommentEmote) => {
-            Image(em.url)
-              .width(32)
-              .height(32)
-              .objectFit(ImageFit.Contain)
-              .draggable(false)
-              .margin({ right: 8, bottom: 8 })
+    Column() {
+      if (this.composerPackages.length > 0) {
+        // 表情包 Tab 行：每个包一个图标（无图标用名字首字兜底），右侧刷新
+        Row() {
+          Scroll() {
+            Row({ space: 6 }) {
+              ForEach(this.composerPackages, (pack: CommentEmotePackage, index: number) => {
+                Column() {
+                  if (pack.iconUrl.length > 0) {
+                    Image(pack.iconUrl)
+                      .width(26)
+                      .height(26)
+                      .objectFit(ImageFit.Contain)
+                      .draggable(false)
+                  } else {
+                    Text(pack.name.length > 0 ? pack.name.substring(0, 1) : '表')
+                      .fontSize(15)
+                      .fontColor($r('app.color.text_secondary'))
+                  }
+                }
+                .width(38)
+                .height(38)
+                .justifyContent(FlexAlign.Center)
+                .backgroundColor(this.composerPkgIndex === index
+                  ? $r('app.color.brand_tint') : Color.Transparent)
+                .borderRadius(8)
+                .onClick(() => {
+                  this.composerPkgIndex = index;
+                })
+              }, (pack: CommentEmotePackage, index: number) =>
+                `pkg_${index}_${pack.name}_${pack.emotes.length}_${pack.iconUrl}`)
+            }
+            .alignItems(VerticalAlign.Center)
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .layoutWeight(1)
+          .align(Alignment.Start)
+
+          if (this.composerEmotesLoading) {
+            LoadingProgress()
+              .width(18)
+              .height(18)
+              .color($r('app.color.text_tertiary'))
+              .margin({ left: 6, right: 6 })
+          } else {
+            Text('刷新')
+              .fontSize(12)
+              .fontColor($r('app.color.text_tertiary'))
+              .padding({ left: 8, right: 8, top: 6, bottom: 6 })
               .onClick(() => {
-                this.insertChunk(em.text);
+                this.loadComposerEmotes(true);
               })
-          }, (em: CommentEmote) => `emote_${em.text}`)
-        } else {
-          ForEach(COMPOSER_EMOJIS, (item: string) => {
-            Text(`[${item}]`)
-              .fontSize(13)
-              .fontColor($r('app.color.text_secondary'))
-              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-              .backgroundColor($r('app.color.bg_field'))
-              .borderRadius(8)
-              .margin({ right: 6, bottom: 6 })
-              .onClick(() => {
-                this.insertChunk(`[${item}]`);
-              })
-          }, (item: string) => `emoji_${item}`)
+          }
         }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        // 当前包内的表情网格：文字表情显示文字，图片表情显示图片
+        Scroll() {
+          Flex({ wrap: FlexWrap.Wrap }) {
+            ForEach((this.currentEmotePackage() as CommentEmotePackage).emotes, (em: CommentEmote) => {
+              if (em.isText) {
+                Text(em.text)
+                  .fontSize(13)
+                  .fontColor($r('app.color.text_secondary'))
+                  .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                  .backgroundColor($r('app.color.bg_field'))
+                  .borderRadius(8)
+                  .margin({ right: 6, bottom: 6 })
+                  .maxLines(1)
+                  .onClick(() => {
+                    this.insertChunk(em.text);
+                  })
+              } else {
+                Image(em.url)
+                  .width(36)
+                  .height(36)
+                  .objectFit(ImageFit.Contain)
+                  .draggable(false)
+                  .margin({ right: 8, bottom: 8 })
+                  .onClick(() => {
+                    this.insertChunk(em.text);
+                  })
+              }
+            }, (em: CommentEmote) => `emote_${em.text}_${em.url}_${em.isText}`)
+          }
+          .width('100%')
+        }
+        .layoutWeight(1)
+        .scrollBar(BarState.Off)
+        .align(Alignment.Top)
+        .margin({ top: 4 })
+      } else if (this.composerEmotesLoading) {
+        Row({ space: 8 }) {
+          LoadingProgress()
+            .width(20)
+            .height(20)
+            .color($r('app.color.text_tertiary'))
+          Text('表情加载中…')
+            .fontSize(12)
+            .fontColor($r('app.color.text_tertiary'))
+        }
+        .width('100%')
+        .height('100%')
+        .justifyContent(FlexAlign.Center)
+      } else {
+        Scroll() {
+          Column({ space: 6 }) {
+            if (this.composerEmotesError) {
+              Text('表情加载失败，点击重试')
+                .fontSize(12)
+                .fontColor($r('app.color.text_tertiary'))
+                .onClick(() => {
+                  this.loadComposerEmotes(true);
+                })
+            }
+            Flex({ wrap: FlexWrap.Wrap }) {
+              ForEach(COMPOSER_EMOJIS, (item: string) => {
+                Text(`[${item}]`)
+                  .fontSize(13)
+                  .fontColor($r('app.color.text_secondary'))
+                  .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+                  .backgroundColor($r('app.color.bg_field'))
+                  .borderRadius(8)
+                  .margin({ right: 6, bottom: 6 })
+                  .onClick(() => {
+                    this.insertChunk(`[${item}]`);
+                  })
+              }, (item: string) => `emoji_${item}`)
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        }
+        .layoutWeight(1)
+        .scrollBar(BarState.Off)
+        .align(Alignment.Top)
       }
-      .width('100%')
     }
     .width('100%')
-    .height(126)
-    .scrollBar(BarState.Off)
-    .align(Alignment.Top)
+    .height(190)
+    .padding({ left: 12, right: 12, top: 6, bottom: 4 })
+    .alignItems(HorizontalAlign.Start)
   }
 
   /** 评论输入浮层：遮罩 + 底部输入卡（顶层评论与楼中楼回复共用） */

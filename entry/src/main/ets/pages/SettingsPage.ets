@@ -9,6 +9,7 @@ const ROUTE_PLAYER: string = 'settings_player';
 const ROUTE_AUDIO: string = 'settings_audio';
 const ROUTE_SECTIONS: string = 'settings_sections';
 const ROUTE_ACCESSIBILITY: string = 'settings_accessibility';
+const ROUTE_STORAGE: string = 'settings_storage';
 
 /**
  * 设置一级总览页（V2.2.1 文案修订），入口在「我的 → 沐哩设置」。
@@ -100,6 +101,9 @@ export struct SettingsPage {
 
           this.entryCard($r('sys.symbol.hand_thumbsup'), '辅助功能',
             '空降助手、视频推荐流来源与黑名单管理', ROUTE_ACCESSIBILITY)
+
+          this.entryCard($r('sys.symbol.archivebox'), '缓存与存储',
+            '仅 Wi-Fi 下载、默认缓存清晰度与清除缓存', ROUTE_STORAGE)
         }
         .width('100%')
         .padding({ left: PAGE_PADDING, right: PAGE_PADDING })

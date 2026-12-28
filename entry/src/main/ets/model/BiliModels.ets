@@ -593,3 +593,60 @@ export class RelationOpenParam {
     this.mid = mid;
   }
 }
+
+/** UP 主主页上的一个合集 / 系列（V2.2.5 五页签） */
+export class SpaceSeasonSeries {
+  /** 'season' = 合集，'series' = 系列 */
+  kind: string = 'season';
+  id: number = 0;
+  title: string = '';
+  cover: string = '';
+  /** 合集 / 系列内的视频数 */
+  total: number = 0;
+}
+
+/** 合集 / 系列列表一页 */
+export class SpaceSeasonSeriesPage {
+  items: Array<SpaceSeasonSeries> = [];
+  total: number = 0;
+  hasMore: boolean = false;
+}
+
+/** UP 主专栏文章 */
+export class SpaceArticle {
+  id: number = 0;
+  title: string = '';
+  cover: string = '';
+  /** 发布时间（秒级时间戳） */
+  pubTs: number = 0;
+  viewText: string = '';
+  replyText: string = '';
+}
+
+/** 专栏列表一页 */
+export class SpaceArticlePage {
+  items: Array<SpaceArticle> = [];
+  total: number = 0;
+  hasMore: boolean = false;
+}
+
+/** 打开合集 / 系列视频列表页的路由参数（pushPathByName('spaceCollection', param)） */
+export class SpaceCollectionParam {
+  mid: number = 0;
+  /** 'season' = 合集，'series' = 系列 */
+  kind: string = 'season';
+  id: number = 0;
+  title: string = '';
+  cover: string = '';
+  total: number = 0;
+
+  constructor(mid: number, kind: string, id: number, title: string, cover: string = '',
+    total: number = 0) {
+    this.mid = mid;
+    this.kind = kind;
+    this.id = id;
+    this.title = title;
+    this.cover = cover;
+    this.total = total;
+  }
+}
