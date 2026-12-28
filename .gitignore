@@ -37,3 +37,6 @@
 .DS_Store
 Thumbs.db
 desktop.ini
+/pilink_analysis
+*.py
+*.txt
