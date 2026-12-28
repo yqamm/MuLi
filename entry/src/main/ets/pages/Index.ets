@@ -30,20 +30,23 @@ import {
   SECTION_APPEARANCE, SECTION_PLAYER, SECTION_SECTIONS, SECTION_ACCESSIBILITY, SettingsDetailPage
 } from './SettingsDetailPage';
 import { SettingsAudioPage } from './SettingsAudioPage';
+import { SettingsStoragePage } from './SettingsStoragePage';
 import { SettingsCommentFilterPage } from './SettingsCommentFilterPage';
 import { BlacklistPage } from './BlacklistPage';
 import { SponsorBlockPage } from './SponsorBlockPage';
 import { UserRoutePage } from './UserRoutePage';
 import { UserSearchPage } from './UserSearchPage';
+import { SpaceCollectionPage } from './SpaceCollectionPage';
 import { VideoPage } from './VideoPage';
 import { AuthService } from '../services/AuthService';
 import { KEY_MSG_UNREAD, MessageService } from '../services/MessageService';
 import { MSG_KIND_REPLY, MsgOpenParam } from '../model/MsgModels';
 import { AppPrefs } from '../services/AppPrefs';
+import { HoldingHandService } from '../services/HoldingHandService';
 import { PiPHost } from '../services/PiPHost';
 import { ScrollSignal } from '../common/ScrollSignal';
 import { UserOpenParam, UserProfile, UserSearchParam, VideoOpenParam, FavFolderOpenParam,
-  RelationOpenParam } from '../model/BiliModels';
+  RelationOpenParam, SpaceCollectionParam } from '../model/BiliModels';
 import {
   HdsNavigation, HdsNavigationTitleMode, HdsTabs, HdsTabsController, ScrollEffectType, hdsMaterial
 } from '@kit.UIDesignKit';
@@ -105,6 +108,8 @@ struct Index {
   @StorageLink('muli_barHidden') @Watch('onBarSignal') barSignal: boolean = false;
   /** 设置里的「底部隐藏」开关 */
   @StorageLink('muli_bottomHide') @Watch('onBottomHidePref') bottomHide: boolean = true;
+  /** 设置里的「字体大小」（V2.2.4 补充）：变化时立即应用系统字体缩放 */
+  @StorageLink(AppPrefs.KEY_FONT_SCALE) @Watch('onFontScalePref') fontScale: number = 1;
   @State barHidden: boolean = false;
   private pathStack: NavPathStack = new NavPathStack();
   private tabsController: HdsTabsController = new HdsTabsController();
@@ -163,9 +168,26 @@ struct Index {
     AppPrefs.load(this.getUIContext().getHostContext() as common.UIAbilityContext).then(() => {
       ScrollSignal.enabled = this.bottomHide;
       this.applyStartTab();
+      this.applyFontScale();
+      HoldingHandService.sync();
     }).catch(() => {
       // 设置读取失败按默认值启动
     });
+  }
+
+  /** 字体大小设置变化：立即应用（设置页改动无需重启） */
+  private onFontScalePref(): void {
+    this.applyFontScale();
+  }
+
+  /** 把「字体大小」下标换算成系统字体缩放比例并应用到本应用 */
+  private applyFontScale(): void {
+    try {
+      const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      ctx.getApplicationContext().setFontSizeScale(AppPrefs.fontScaleValue(this.fontScale));
+    } catch (err) {
+      console.warn(`MuLiFontScale apply failed: ${String(err)}`);
+    }
   }
 
   /** 按「默认启动页」设置切到对应页签；版块未建立时回退首页 */
@@ -443,6 +465,14 @@ struct Index {
       return p;
     }
     return new WebLinkParam();
+  }
+
+  /** 合集 / 系列视频列表页参数：SpaceCollectionParam 直传，其余给空参数 */
+  private spaceCollectionParamOf(param: Object): SpaceCollectionParam {
+    if (param instanceof SpaceCollectionParam) {
+      return param as SpaceCollectionParam;
+    }
+    return new SpaceCollectionParam(0, 'season', 0, '');
   }
 
   /** 我的收藏 / 观看历史 / 稍后再看：参数是 kind 字符串，兜底给收藏 */
@@ -752,6 +782,8 @@ struct Index {
       SettingsDetailPage({ pathStack: this.pathStack, section: SECTION_ACCESSIBILITY })
     } else if (name === 'settings_audio') {
       SettingsAudioPage({ pathStack: this.pathStack })
+    } else if (name === 'settings_storage') {
+      SettingsStoragePage({ pathStack: this.pathStack })
     } else if (name === 'settings_comment_filter') {
       SettingsCommentFilterPage({ pathStack: this.pathStack })
     } else if (name === 'settings_blacklist') {
@@ -767,6 +799,12 @@ struct Index {
         pathStack: this.pathStack,
         mid: this.midOf(param),
         userName: this.userSearchNameOf(param),
+        statusBarH: this.statusBarH
+      })
+    } else if (name === 'spaceCollection') {
+      SpaceCollectionPage({
+        pathStack: this.pathStack,
+        param: this.spaceCollectionParamOf(param),
         statusBarH: this.statusBarH
       })
     } else if (name === 'webLink') {

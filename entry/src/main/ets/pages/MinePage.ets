@@ -45,6 +45,8 @@ export struct MinePage {
   @StorageLink('loginTick') @Watch('onLoginTick') loginTick: number = 0;
   /** 全局 IP 属地开关：关掉后本人资料里也不再显示属地 */
   @StorageLink(AppPrefs.KEY_SHOW_IP) showIpLocation: boolean = true;
+  /** 外观展示「显示年度大会员徽标」（V2.2.4 补充）：仅登录时生效 */
+  @StorageLink(AppPrefs.KEY_SHOW_ANNUAL_VIP) showAnnualVipBadge: boolean = false;
   /** 标题栏图标触发的动作（路由壳持有标题栏，通过自增 tick 通知本页） */
   @Link @Watch('onCoverTick') coverTick: number;
   @Link @Watch('onLogoutTick') logoutTick: number;
@@ -350,6 +352,25 @@ export struct MinePage {
     })
   }
 
+  /** 年度大会员：金渐变装饰徽标（开启后无视真实 VIP 状态恒显示） */
+  @Builder
+  annualVipBadge() {
+    Text('年度大会员')
+      .fontSize(10)
+      .fontWeight(FontWeight.Medium)
+      .fontColor('#6B4A00')
+      .padding({ left: 5, right: 5, top: 2, bottom: 2 })
+      .backgroundColor('#F7D774')
+      .linearGradient({
+        angle: 90,
+        colors: [['#FFE7A8', 0], ['#F3C24F', 1]]
+      })
+      .border({ width: 0.5, color: '#E6B23C' })
+      .borderRadius(6)
+      .maxLines(1)
+      .flexShrink(0)
+  }
+
   @Builder
   profileCard() {
     Row() {
@@ -394,8 +415,11 @@ export struct MinePage {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               // 不用 layoutWeight 撑满整行，否则徽章被顶到最右、和昵称间隔过大；
               // 改为按内容宽度并设上限，超长昵称省略，徽章紧跟在昵称右侧。
-              .constraintSize({ maxWidth: '78%' })
+              .constraintSize({ maxWidth: this.showAnnualVipBadge && this.profile.isLogin ? '56%' : '78%' })
             this.levelBadge()
+            if (this.showAnnualVipBadge && this.profile.isLogin) {
+              this.annualVipBadge()
+            }
           }
           .width('100%')
           .height(24)

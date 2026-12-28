@@ -29,6 +29,10 @@
       {
         // 画中画 + 后台播放：进小窗后应用转后台，仍要把播放交给长时任务维持
         "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
+      },
+      {
+        // 智感握持：监听系统握持手事件（V2.2.4 补充）
+        "name": "ohos.permission.DETECT_GESTURE"
       }
     ],
     "abilities": [

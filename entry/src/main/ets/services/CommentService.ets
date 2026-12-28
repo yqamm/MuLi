@@ -5,10 +5,24 @@ const TAG = 'MuLiComment';
 
 /** 评论正文里的表情：b 站正文用 `[doge]` 这样的文字标记，emote 给它对应的图片地址 */
 export class CommentEmote {
-  /** 正文里的原始标记，例如 `[doge]` */
+  /** 正文里的原始标记，例如 `[doge]`（文字表情包则为要插入的文字） */
   text: string = '';
-  /** 表情图片地址（https） */
+  /** 表情图片地址（https）；文字表情包为空 */
   url: string = '';
+  /** 是否是文字表情（`type == 4` 的包或没有图片地址的条目）：面板里显示文字而非图片 */
+  isText: boolean = false;
+}
+
+/** 表情包（/x/emote/user/panel/web 的 packages 单项）：每个包对应面板底部一个 Tab */
+export class CommentEmotePackage {
+  /** 包 Tab 上显示的图标（可能为空，此时用包名首字兜底） */
+  iconUrl: string = '';
+  /** 包名（接口 text 字段，可能为空） */
+  name: string = '';
+  /** 1 = 普通图片表情包，4 = 文字表情包（参考 PiliNara Package.type） */
+  kind: number = 0;
+  /** 包内表情（保持接口顺序） */
+  emotes: Array<CommentEmote> = [];
 }
 
 /** 评论正文里附带的图片（V2.1.7：只展示别人评论里的图，自己不接图片发送） */
@@ -279,15 +293,19 @@ export class CommentService {
   }
 
   /**
-   * 输入面板的表情列表：`/x/emote/user/panel/web` 返回当前登录用户的表情包（未登录时为空）。
-   * 接口空/失败就退回「评论里见过的表情」——未登录也能有图，不会只剩一屏 `[文字]`。
+   * 输入面板的表情包列表：`/x/emote/user/panel/web` 返回当前登录用户的表情包
+   * （未登录时为空）。参考 PiliNara 按 packages 分组：每包一个 Tab，
+   * 包内表情取自 `emote`（接口实际字段名，旧代码误读 `emotes` 导致整包丢失）；
+   * `type == 4` 为文字表情包，没有图片地址，面板里直接显示文字。
+   * 评论里见过的表情（content.emote）也会补进「常用」包，保证至少有图可用。
    */
-  static async emotePanel(): Promise<Array<CommentEmote>> {
-    const out: Array<CommentEmote> = [];
-    const seen: Map<string, boolean> = new Map<string, boolean>();
+  static async emotePanel(): Promise<Array<CommentEmotePackage>> {
+    const out: Array<CommentEmotePackage> = [];
+    const allSeen: Set<string> = new Set<string>();
     try {
       const query: Record<string, string> = {};
       query['business'] = 'reply';
+      query['web_location'] = '333.1245';
       const body: Record<string, Object> = await BiliHttp.getJson(
         BiliHttp.API_HOST, '/x/emote/user/panel/web', query, 'https://www.bilibili.com/');
       if (J.num(body, 'code') === 0) {
@@ -295,39 +313,89 @@ export class CommentService {
         const packages: Array<Object> = J.arr(data, 'packages');
         for (let i = 0; i < packages.length; i++) {
           const pkg: Record<string, Object> = packages[i] as Record<string, Object>;
-          const emotes: Array<Object> = J.arr(pkg, 'emotes');
-          for (let k = 0; k < emotes.length; k++) {
-            const raw: Record<string, Object> = emotes[k] as Record<string, Object>;
+          // 接口字段名为单数 `emote`；少数接口/旧缓存用 `emotes`，两者都兼容
+          let rawEmotes: Array<Object> = J.arr(pkg, 'emote');
+          if (rawEmotes.length === 0) {
+            rawEmotes = J.arr(pkg, 'emotes');
+          }
+          if (rawEmotes.length === 0) {
+            continue;
+          }
+          const pack: CommentEmotePackage = new CommentEmotePackage();
+          pack.name = J.str(pkg, 'text');
+          if (pack.name.length === 0) {
+            pack.name = J.str(pkg, 'package_name');
+          }
+          pack.kind = J.num(pkg, 'type');
+          pack.iconUrl = CommentService.normalizeEmoteUrl(J.str(pkg, 'url'));
+          const textPkg: boolean = pack.kind === 4;
+          const localSeen: Set<string> = new Set<string>();
+          for (let k = 0; k < rawEmotes.length; k++) {
+            const raw: Record<string, Object> = rawEmotes[k] as Record<string, Object>;
             const text: string = J.str(raw, 'text');
             let url: string = J.str(raw, 'url');
             if (url.length === 0) {
               url = J.str(raw, 'gif_url');
             }
             url = CommentService.normalizeEmoteUrl(url);
-            if (text.length > 0 && url.length > 0 && !seen.has(text)) {
-              seen.set(text, true);
-              const emote: CommentEmote = new CommentEmote();
-              emote.text = text;
-              emote.url = url;
-              out.push(emote);
+            if (text.length === 0 && url.length === 0) {
+              continue;
+            }
+            const key: string = text.length > 0 ? text : url;
+            if (localSeen.has(key)) {
+              continue;
+            }
+            localSeen.add(key);
+            const emote: CommentEmote = new CommentEmote();
+            emote.text = text.length > 0 ? text : url;
+            emote.url = url;
+            emote.isText = textPkg || url.length === 0;
+            pack.emotes.push(emote);
+            if (url.length > 0 && text.length > 0) {
+              CommentService.emoteCache.set(text, url);
+              allSeen.add(text);
             }
           }
+          if (pack.emotes.length === 0) {
+            continue;
+          }
+          if (pack.iconUrl.length === 0) {
+            pack.iconUrl = pack.emotes[0].url;
+          }
+          if (pack.name.length === 0) {
+            pack.name = `表情包 ${out.length + 1}`;
+          }
+          out.push(pack);
         }
       }
     } catch (err) {
       console.warn(`${TAG} emote panel failed: ${String(err)}`);
     }
-    // 补上评论里见过、但面板接口没返回的表情
+    // 补上评论里见过、但面板接口没返回的表情（未登录时尤其重要）
+    const cachedEmotes: Array<CommentEmote> = [];
     CommentService.emoteCache.forEach((url: string, text: string) => {
-      if (!seen.has(text)) {
-        seen.set(text, true);
+      if (!allSeen.has(text) && url.length > 0) {
+        allSeen.add(text);
         const emote: CommentEmote = new CommentEmote();
         emote.text = text;
         emote.url = url;
-        out.push(emote);
+        emote.isText = false;
+        cachedEmotes.push(emote);
       }
     });
-    console.info(`${TAG} emote panel size=${out.length}`);
+    if (cachedEmotes.length > 0) {
+      const pack: CommentEmotePackage = new CommentEmotePackage();
+      pack.name = '常用';
+      pack.iconUrl = cachedEmotes[0].url;
+      pack.kind = 1;
+      pack.emotes = cachedEmotes;
+      out.push(pack);
+    }
+    let total: number = 0;
+    for (let i = 0; i < out.length; i++) {
+      total += out[i].emotes.length;
+    }
+    console.info(`${TAG} emote panel packages=${out.length} emotes=${total}`);
     return out;
   }
 

@@ -8,9 +8,13 @@ import {
   RelationPage,
   RelationUser,
   SpaceArchivePage,
+  SpaceArticle,
+  SpaceArticlePage,
   SpaceBangumi,
   SpaceBangumiPage,
   SpaceBundle,
+  SpaceSeasonSeries,
+  SpaceSeasonSeriesPage,
   UserSpace,
   VideoCard
 } from '../model/BiliModels';
@@ -201,14 +205,15 @@ export class SpaceService {
    * 投稿列表分页。
    * vlist 里没有 duration 数字字段，只有 "19:33" 这种 length 字符串，需要自己解析成秒。
    */
-  static async archives(mid: number, page: number, pageSize: number): Promise<SpaceArchivePage> {
+  static async archives(mid: number, page: number, pageSize: number,
+    order: string = 'pubdate'): Promise<SpaceArchivePage> {
     const result: SpaceArchivePage = new SpaceArchivePage();
     result.page = page;
     const params: Record<string, string> = {};
     params['mid'] = `${mid}`;
     params['ps'] = `${pageSize}`;
     params['pn'] = `${page}`;
-    params['order'] = 'pubdate';
+    params['order'] = order;
     params['platform'] = 'web';
     params['web_location'] = '1550101';
     const query: Record<string, string> = await WbiSign.signQuery(params);
@@ -294,6 +299,196 @@ export class SpaceService {
     }
     result.hasMore = result.cards.length >= pageSize &&
       (result.total === 0 || result.page * pageSize < result.total);
+  }
+
+  /**
+   * UP 主主页「合集 / 系列」页签（V2.2.5）：`/x/polymer/web-space/seasons_series_list`。
+   *
+   * 一个接口同时返回合集（seasons_list）与系列（series_list），两边都只有
+   * meta（id / 标题 / 封面 / 视频数）；meta 里的 total 才是条目数，外层的 page 是分页信息。
+   */
+  static async seasonsSeries(mid: number, page: number,
+    pageSize: number = 10): Promise<SpaceSeasonSeriesPage> {
+    const result: SpaceSeasonSeriesPage = new SpaceSeasonSeriesPage();
+    const params: Record<string, string> = {};
+    params['mid'] = `${mid}`;
+    params['page_num'] = `${page}`;
+    params['page_size'] = `${pageSize}`;
+    const body: Record<string, Object> = await BiliHttp.getJson(
+      BiliHttp.API_HOST, '/x/polymer/web-space/seasons_series_list', params,
+      `https://space.bilibili.com/${mid}`);
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      const message: string = J.str(body, 'message');
+      throw new Error(message.length > 0 ? message : `合集接口返回 ${code}`);
+    }
+    const data: Record<string, Object> = J.obj(body, 'data');
+    const lists: Record<string, Object> = J.obj(data, 'items_lists');
+    const pageInfo: Record<string, Object> = J.obj(lists, 'page');
+    result.total = J.num(pageInfo, 'total');
+    const seasons: Array<Object> = J.arr(lists, 'seasons_list');
+    for (let i = 0; i < seasons.length; i++) {
+      const meta: Record<string, Object> = J.obj(seasons[i] as Record<string, Object>, 'meta');
+      const item: SpaceSeasonSeries = new SpaceSeasonSeries();
+      item.kind = 'season';
+      item.id = J.num(meta, 'season_id');
+      item.title = J.str(meta, 'name').length > 0 ? J.str(meta, 'name') : J.str(meta, 'title');
+      item.cover = J.str(meta, 'cover').replace(/^http:/, 'https:');
+      item.total = J.num(meta, 'total');
+      if (item.id > 0 && item.title.length > 0) {
+        result.items.push(item);
+      }
+    }
+    const series: Array<Object> = J.arr(lists, 'series_list');
+    for (let i = 0; i < series.length; i++) {
+      const meta: Record<string, Object> = J.obj(series[i] as Record<string, Object>, 'meta');
+      const item: SpaceSeasonSeries = new SpaceSeasonSeries();
+      item.kind = 'series';
+      item.id = J.num(meta, 'series_id');
+      item.title = J.str(meta, 'name').length > 0 ? J.str(meta, 'name') : J.str(meta, 'title');
+      item.cover = J.str(meta, 'cover').replace(/^http:/, 'https:');
+      item.total = J.num(meta, 'total');
+      if (item.id > 0 && item.title.length > 0) {
+        result.items.push(item);
+      }
+    }
+    result.hasMore = result.items.length >= pageSize &&
+      (result.total === 0 || page * pageSize < result.total);
+    console.info(`${TAG} seasonsSeries mid=${mid} page=${page} got=${result.items.length} total=${result.total}`);
+    return result;
+  }
+
+  /** 合集内的视频列表：`/x/polymer/web-space/seasons_archives_list` */
+  static async seasonArchives(mid: number, seasonId: number, page: number,
+    pageSize: number = 30, ascending: boolean = false): Promise<SpaceArchivePage> {
+    const result: SpaceArchivePage = new SpaceArchivePage();
+    result.page = page;
+    const params: Record<string, string> = {};
+    params['mid'] = `${mid}`;
+    params['season_id'] = `${seasonId}`;
+    params['sort_reverse'] = ascending ? 'true' : 'false';
+    params['page_size'] = `${pageSize}`;
+    params['page_num'] = `${page}`;
+    params['web_location'] = '333.1387';
+    const body: Record<string, Object> = await BiliHttp.getJson(
+      BiliHttp.API_HOST, '/x/polymer/web-space/seasons_archives_list', params,
+      `https://space.bilibili.com/${mid}/lists/${seasonId}?type=season`);
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      const message: string = J.str(body, 'message');
+      throw new Error(message.length > 0 ? message : `合集视频接口返回 ${code}`);
+    }
+    const data: Record<string, Object> = J.obj(body, 'data');
+    const pageInfo: Record<string, Object> = J.obj(data, 'page');
+    result.total = J.num(pageInfo, 'total');
+    SpaceService.parseSimpleArchives(result, J.arr(data, 'archives'), mid);
+    result.hasMore = result.cards.length >= pageSize &&
+      (result.total === 0 || page * pageSize < result.total);
+    return result;
+  }
+
+  /** 系列内的视频列表：`/x/series/archives`（旧接口，现行仍可用） */
+  static async seriesArchives(mid: number, seriesId: number, page: number,
+    pageSize: number = 30, sort: string = 'desc'): Promise<SpaceArchivePage> {
+    const result: SpaceArchivePage = new SpaceArchivePage();
+    result.page = page;
+    const params: Record<string, string> = {};
+    params['mid'] = `${mid}`;
+    params['series_id'] = `${seriesId}`;
+    params['sort'] = sort;
+    params['ps'] = `${pageSize}`;
+    params['pn'] = `${page}`;
+    params['web_location'] = '333.1387';
+    const body: Record<string, Object> = await BiliHttp.getJson(
+      BiliHttp.API_HOST, '/x/series/archives', params,
+      `https://space.bilibili.com/${mid}`);
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      const message: string = J.str(body, 'message');
+      throw new Error(message.length > 0 ? message : `系列视频接口返回 ${code}`);
+    }
+    const data: Record<string, Object> = J.obj(body, 'data');
+    const pageInfo: Record<string, Object> = J.obj(data, 'page');
+    result.total = J.num(pageInfo, 'total');
+    SpaceService.parseSimpleArchives(result, J.arr(data, 'archives'), mid);
+    result.hasMore = result.cards.length >= pageSize &&
+      (result.total === 0 || page * pageSize < result.total);
+    return result;
+  }
+
+  /** 合集 / 系列共用：archives 里每条只有 aid / bvid / title / pic / duration / pubdate / stat */
+  private static parseSimpleArchives(result: SpaceArchivePage, list: Array<Object>, mid: number): void {
+    for (let i = 0; i < list.length; i++) {
+      const item: Record<string, Object> = list[i] as Record<string, Object>;
+      const title: string = J.str(item, 'title');
+      if (title.length === 0) {
+        continue;
+      }
+      const stat: Record<string, Object> = J.obj(item, 'stat');
+      result.cards.push({
+        aid: J.num(item, 'aid'),
+        bvid: J.str(item, 'bvid'),
+        cid: 0,
+        title: title,
+        cover: J.str(item, 'pic').replace(/^http:/, 'https:'),
+        author: '',
+        authorFace: '',
+        authorMid: mid,
+        duration: J.num(item, 'duration'),
+        pubTs: J.num(item, 'pubdate'),
+        viewText: `${shortCount(J.num(stat, 'view'))}播放`,
+        danmuText: `${shortCount(J.num(stat, 'danmaku'))}弹幕`,
+        likeText: '',
+        replyText: '',
+        cornerText: '',
+        followed: false,
+        vertical: false
+      });
+    }
+  }
+
+  /** UP 主专栏文章：`/x/space/article`（data 里是 articles / count） */
+  static async articles(mid: number, page: number, pageSize: number = 20): Promise<SpaceArticlePage> {
+    const result: SpaceArticlePage = new SpaceArticlePage();
+    const params: Record<string, string> = {};
+    params['mid'] = `${mid}`;
+    params['pn'] = `${page}`;
+    params['ps'] = `${pageSize}`;
+    const body: Record<string, Object> = await BiliHttp.getJson(
+      BiliHttp.API_HOST, '/x/space/article', params, `https://space.bilibili.com/${mid}`);
+    const code: number = J.num(body, 'code');
+    if (code !== 0) {
+      const message: string = J.str(body, 'message');
+      throw new Error(message.length > 0 ? message : `专栏接口返回 ${code}`);
+    }
+    const data: Record<string, Object> = J.obj(body, 'data');
+    result.total = J.num(data, 'count');
+    const list: Array<Object> = J.arr(data, 'articles');
+    for (let i = 0; i < list.length; i++) {
+      const raw: Record<string, Object> = list[i] as Record<string, Object>;
+      const item: SpaceArticle = new SpaceArticle();
+      item.id = J.num(raw, 'id');
+      item.title = SpaceService.cleanTitle(J.str(raw, 'title'));
+      let cover: string = J.str(raw, 'banner_url');
+      if (cover.length === 0) {
+        const images: Array<Object> = J.arr(raw, 'origin_image_urls');
+        if (images.length > 0) {
+          cover = images[0] as string;
+        }
+      }
+      item.cover = cover.replace(/^http:/, 'https:');
+      item.pubTs = J.num(raw, 'publish_time');
+      const stat: Record<string, Object> = J.obj(raw, 'stats');
+      item.viewText = `${shortCount(J.num(stat, 'view'))}阅读`;
+      item.replyText = `${shortCount(J.num(stat, 'reply'))}评论`;
+      if (item.id > 0) {
+        result.items.push(item);
+      }
+    }
+    result.hasMore = result.items.length >= pageSize &&
+      (result.total === 0 || page * pageSize < result.total);
+    console.info(`${TAG} articles mid=${mid} page=${page} got=${result.items.length} total=${result.total}`);
+    return result;
   }
 
   /** 搜索结果标题：去掉 <em class="keyword"> 并解码常见 HTML 实体 */

@@ -5,6 +5,7 @@ import { MaterialScope } from '../common/Materials';
 import { CARD_RADIUS, PAGE_PADDING } from '../common/DesignSpec';
 import { Channel, ChannelRegistry } from '../model/ChannelRegistry';
 import { AppPrefs } from '../services/AppPrefs';
+import { HoldingHandService } from '../services/HoldingHandService';
 import { PlayerPrefs } from '../services/PlayerPrefs';
 
 const ROW_HEIGHT: number = 52;
@@ -113,6 +114,13 @@ export struct SettingsDetailPage {
   @StorageLink(AppPrefs.KEY_QUICK_MENU) quickMenu: boolean = true;
   @StorageLink(AppPrefs.KEY_BRIEF_AUTO_EXPAND) briefAutoExpand: boolean = false;
   @StorageLink(AppPrefs.KEY_BRIEF_COPY) briefCopy: boolean = true;
+  /** 外观展示（V2.2.4 补充）：条目入场特效 / 字体大小 / 年度大会员徽标 */
+  @StorageLink(AppPrefs.KEY_ENTRY_ANIM) entryAnim: number = 0;
+  @StorageLink(AppPrefs.KEY_FONT_SCALE) fontScaleIndex: number = 1;
+  @StorageLink(AppPrefs.KEY_SHOW_ANNUAL_VIP) showAnnualVip: boolean = false;
+  /** 智感握持（V2.2.4 补充）：默认关；设备不支持时不显示该项 */
+  @StorageLink(AppPrefs.KEY_HOLDING_HAND) holdingHand: boolean = false;
+  @State holdingHandSupported: boolean = false;
   /** 播放器偏好（与播放页共用同一个 preferences store，两边改一处即同步） */
   @State quality: number = 0;
   /** 全屏模式锁定图标位置（V2.2.3 补充）：0 左侧 / 1 右侧 */
@@ -130,6 +138,7 @@ export struct SettingsDetailPage {
 
   aboutToAppear(): void {
     this.materialLevel = MaterialScope.detectLevel();
+    this.holdingHandSupported = HoldingHandService.isSupported();
     PlayerPrefs.load(this.context()).then((prefs: PlayerPrefs) => {
       this.prefs = prefs;
       this.quality = prefs.quality;
@@ -244,6 +253,9 @@ export struct SettingsDetailPage {
     // 先写 AppStorage（@StorageLink 订阅者即时刷新），再落盘
     AppStorage.setOrCreate(key, value);
     AppPrefs.save(this.context(), key, value);
+    if (key === AppPrefs.KEY_HOLDING_HAND) {
+      HoldingHandService.sync();
+    }
   }
 
   private pickNumber(key: string, value: number): void {
@@ -899,10 +911,40 @@ export struct SettingsDetailPage {
         AppStorage.setOrCreate('muli_recFeedTick', (AppStorage.get<number>('muli_recFeedTick') ?? 0) + 1);
         this.toast('已切换推荐流来源，回到首页自动刷新');
       }
+      return;
+    }
+    if (key === AppPrefs.KEY_ENTRY_ANIM) {
+      this.entryAnim = index;
+      this.pickNumber(AppPrefs.KEY_ENTRY_ANIM, index);
+      return;
+    }
+    if (key === AppPrefs.KEY_FONT_SCALE) {
+      this.fontScaleIndex = index;
+      this.pickNumber(AppPrefs.KEY_FONT_SCALE, index);
+      return;
     }
   }
 
   // ---------- 分组 ----------
+
+  /** 外观展示（V2.2.4 补充）：放在「通用设置」之前，包含条目入场特效 / 字体大小 / 年度大会员徽标 */
+  @Builder
+  appearanceDisplayGroup() {
+    Column() {
+      this.menuRow('条目入场特效', '推荐流与动态卡片出现时的入场动效',
+        AppPrefs.KEY_ENTRY_ANIM, AppPrefs.ENTRY_ANIM_LABELS[this.entryAnim],
+        AppPrefs.ENTRY_ANIM_LABELS, false)
+      this.menuRow('字体大小', '调整应用内文字整体大小，即时生效',
+        AppPrefs.KEY_FONT_SCALE, AppPrefs.FONT_SCALE_LABELS[this.fontScaleIndex],
+        AppPrefs.FONT_SCALE_LABELS, false)
+      this.toggleRow('显示年度大会员徽标',
+        '仅登录时显示；开启后「我的」页会籍徽标恒显示年度大会员金色徽标（纯本机装饰，不改变真实会籍）',
+        AppPrefs.KEY_SHOW_ANNUAL_VIP, this.showAnnualVip, true)
+    }
+    .width('100%')
+    .backgroundColor($r('app.color.bg_card'))
+    .borderRadius(CARD_RADIUS)
+  }
 
   /** 外观 · 通用设置：全局观感与通用行为 */
   @Builder
@@ -944,7 +986,12 @@ export struct SettingsDetailPage {
       this.toggleRow('横屏模式简介自动展开', '开启后进入横屏视频区简介区域自动展开',
         AppPrefs.KEY_BRIEF_AUTO_EXPAND, this.briefAutoExpand, false)
       this.toggleRow('横屏模式简介内容自由复制', '开启后对简介内容可自由选择复制',
-        AppPrefs.KEY_BRIEF_COPY, this.briefCopy, true)
+        AppPrefs.KEY_BRIEF_COPY, this.briefCopy, !this.holdingHandSupported)
+      if (this.holdingHandSupported) {
+        this.toggleRow('智感握持',
+          '开启后识别左右手握持，评论「评」悬浮钮与回复入口自动换到拇指侧（关闭后固定右侧）',
+          AppPrefs.KEY_HOLDING_HAND, this.holdingHand, true)
+      }
     }
     .width('100%')
     .backgroundColor($r('app.color.bg_card'))
@@ -1328,6 +1375,8 @@ export struct SettingsDetailPage {
               this.sectionLabel('视频推荐')
               this.recFeedGroup()
             } else {
+              this.sectionLabel('外观展示')
+              this.appearanceDisplayGroup()
               this.sectionLabel('通用设置')
               this.appearanceGroup()
               this.sectionLabel('快捷操作')

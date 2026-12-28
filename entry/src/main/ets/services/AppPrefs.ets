@@ -84,6 +84,18 @@ export class AppPrefs {
   static readonly KEY_AUTO_PLAY: string = 'muli_autoPlay';
   /** 移动网络下允许自动播放（V2.2.3 二次补充）：默认关闭，开启后移动网络也会自动播放 */
   static readonly KEY_MOBILE_AUTO_PLAY: string = 'muli_mobileAutoPlay';
+  /** 外观展示：条目入场特效（0 = 关闭，1 = 淡入上浮，2 = 缩放淡入） */
+  static readonly KEY_ENTRY_ANIM: string = 'muli_entryAnim';
+  /** 外观展示：字体大小（下标对应 FONT_SCALE_VALUES，默认标准） */
+  static readonly KEY_FONT_SCALE: string = 'muli_fontScale';
+  /** 外观展示：显示年度大会员徽标（仅登录时显示，纯本地装饰，默认关） */
+  static readonly KEY_SHOW_ANNUAL_VIP: string = 'muli_showAnnualVip';
+  /** 快捷操作：智感握持（默认关；设备不支持时不显示） */
+  static readonly KEY_HOLDING_HAND: string = 'muli_holdingHand';
+  /** 缓存与存储：仅 Wi-Fi 下载（默认开，V2.2.5 占位） */
+  static readonly KEY_CACHE_ONLY_WIFI: string = 'muli_cacheOnlyWifi';
+  /** 缓存与存储：默认缓存清晰度（下标对应 PlayerPrefs.QUALITY_LABELS，V2.2.5 占位） */
+  static readonly KEY_CACHE_QN: string = 'muli_cacheQn';
 
   /** 默认启动页候选：与底部栏版块一一对应，番剧暂未建版块 */
   static readonly START_TAB_LABELS: Array<string> = ['首页', '动态', '番剧', '热门', '直播'];
@@ -112,6 +124,11 @@ export class AppPrefs {
 
   /** 推荐流来源候选（下标即存储值） */
   static readonly REC_FEED_LABELS: Array<string> = ['手机端', 'Web端', '桌面端'];
+  /** 条目入场特效候选（下标即存储值） */
+  static readonly ENTRY_ANIM_LABELS: Array<string> = ['关闭', '淡入上浮', '缩放淡入'];
+  /** 字体大小候选（下标即存储值，默认标准 1.0） */
+  static readonly FONT_SCALE_VALUES: Array<number> = [0.9, 1.0, 1.1, 1.25];
+  static readonly FONT_SCALE_LABELS: Array<string> = ['小', '标准', '大', '特大'];
 
   /** 启动时把磁盘设置灌进 AppStorage（默认值先写，磁盘值覆盖） */
   static async load(context: common.UIAbilityContext): Promise<void> {
@@ -148,6 +165,12 @@ export class AppPrefs {
       AppStorage.setOrCreate(AppPrefs.KEY_REC_FEED, store.getSync('rec_feed', 0) as number);
       AppStorage.setOrCreate(AppPrefs.KEY_AUTO_PLAY, store.getSync('auto_play', false) as boolean);
       AppStorage.setOrCreate(AppPrefs.KEY_MOBILE_AUTO_PLAY, store.getSync('mobile_auto_play', false) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_ENTRY_ANIM, store.getSync('entry_anim', 0) as number);
+      AppStorage.setOrCreate(AppPrefs.KEY_FONT_SCALE, store.getSync('font_scale', 1) as number);
+      AppStorage.setOrCreate(AppPrefs.KEY_SHOW_ANNUAL_VIP, store.getSync('show_annual_vip', false) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_HOLDING_HAND, store.getSync('holding_hand', false) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_CACHE_ONLY_WIFI, store.getSync('cache_only_wifi', true) as boolean);
+      AppStorage.setOrCreate(AppPrefs.KEY_CACHE_QN, store.getSync('cache_qn', 0) as number);
     } catch (err) {
       console.warn(`MuLiAppPrefs load failed: ${String(err)}`);
     }
@@ -184,6 +207,20 @@ export class AppPrefs {
     AppStorage.setOrCreate(AppPrefs.KEY_REC_FEED, 0);
     AppStorage.setOrCreate(AppPrefs.KEY_AUTO_PLAY, false);
     AppStorage.setOrCreate(AppPrefs.KEY_MOBILE_AUTO_PLAY, false);
+    AppStorage.setOrCreate(AppPrefs.KEY_ENTRY_ANIM, 0);
+    AppStorage.setOrCreate(AppPrefs.KEY_FONT_SCALE, 1);
+    AppStorage.setOrCreate(AppPrefs.KEY_SHOW_ANNUAL_VIP, false);
+    AppStorage.setOrCreate(AppPrefs.KEY_HOLDING_HAND, false);
+    AppStorage.setOrCreate(AppPrefs.KEY_CACHE_ONLY_WIFI, true);
+    AppStorage.setOrCreate(AppPrefs.KEY_CACHE_QN, 0);
+  }
+
+  /** 字体大小下标 → 系统字体缩放比例（越界回退标准） */
+  static fontScaleValue(index: number): number {
+    if (index < 0 || index >= AppPrefs.FONT_SCALE_VALUES.length) {
+      return 1;
+    }
+    return AppPrefs.FONT_SCALE_VALUES[index];
   }
 
   static async save(context: common.UIAbilityContext, key: string, value: number | boolean | string): Promise<void> {
@@ -255,6 +292,18 @@ export class AppPrefs {
         return 'auto_play';
       case AppPrefs.KEY_MOBILE_AUTO_PLAY:
         return 'mobile_auto_play';
+      case AppPrefs.KEY_ENTRY_ANIM:
+        return 'entry_anim';
+      case AppPrefs.KEY_FONT_SCALE:
+        return 'font_scale';
+      case AppPrefs.KEY_SHOW_ANNUAL_VIP:
+        return 'show_annual_vip';
+      case AppPrefs.KEY_HOLDING_HAND:
+        return 'holding_hand';
+      case AppPrefs.KEY_CACHE_ONLY_WIFI:
+        return 'cache_only_wifi';
+      case AppPrefs.KEY_CACHE_QN:
+        return 'cache_qn';
       default:
         return key;
     }
