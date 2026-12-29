@@ -260,12 +260,18 @@ export struct MinePage {
         return;
       }
       const ctx: common.UIAbilityContext = this.context();
-      const source = fs.openSync(result.photoUris[0], fs.OpenMode.READ_ONLY);
       const target: string = `${ctx.filesDir}/mine_cover_${Date.now()}.jpg`;
-      const output = fs.openSync(target, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
-      fs.copyFileSync(source.fd, output.fd);
-      fs.closeSync(source);
-      fs.closeSync(output);
+      const source: fs.File = await fs.open(result.photoUris[0], fs.OpenMode.READ_ONLY);
+      try {
+        const output: fs.File = await fs.open(target, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
+        try {
+          await fs.copyFile(source.fd, output.fd);
+        } finally {
+          await fs.close(output);
+        }
+      } finally {
+        await fs.close(source);
+      }
       const saved: string = `file://${target}`;
       this.coverPath = saved;
       await AppPrefs.save(ctx, AppPrefs.KEY_MINE_COVER, saved);
@@ -746,6 +752,7 @@ export struct MinePage {
           .padding({ left: 16, right: 16, top: 9, bottom: 9 })
           .backgroundColor($r('app.color.brand_primary'))
           .borderRadius(10)
+          .enabled(!this.picking)
           .onClick(() => {
             this.applyUrlCover();
           })
@@ -763,6 +770,7 @@ export struct MinePage {
       .justifyContent(FlexAlign.Center)
       .backgroundColor($r('app.color.bg_field'))
       .borderRadius(10)
+      .enabled(!this.picking)
       .onClick(() => {
         this.resetCover();
       })
