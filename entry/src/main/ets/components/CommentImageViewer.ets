@@ -81,16 +81,16 @@ export struct CommentImageViewer {
       }
       const dir: string = `${this.context().cacheDir}/comment_img`;
       try {
-        fs.mkdirSync(dir, true);
+        await fs.mkdir(dir, true);
       } catch (err) {
         // 目录已存在
       }
       const path: string = `${dir}/muli_${Date.now()}.jpg`;
-      const file: fs.File = fs.openSync(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
+      const file: fs.File = await fs.open(path, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(file.fd, buffer);
+        await fs.write(file.fd, buffer);
       } finally {
-        fs.closeSync(file);
+        await fs.close(file);
       }
       return path;
     } finally {
@@ -120,13 +120,16 @@ export struct CommentImageViewer {
         this.toast('已取消保存');
         return;
       }
-      const source: fs.File = fs.openSync(path, fs.OpenMode.READ_ONLY);
-      const target: fs.File = fs.openSync(uris[0], fs.OpenMode.READ_WRITE);
+      const source: fs.File = await fs.open(path, fs.OpenMode.READ_ONLY);
       try {
-        fs.copyFileSync(source.fd, target.fd);
+        const target: fs.File = await fs.open(uris[0], fs.OpenMode.READ_WRITE);
+        try {
+          await fs.copyFile(source.fd, target.fd);
+        } finally {
+          await fs.close(target);
+        }
       } finally {
-        fs.closeSync(source);
-        fs.closeSync(target);
+        await fs.close(source);
       }
       this.toast('图片已保存到相册');
     } catch (err) {
