@@ -37,6 +37,15 @@
 .DS_Store
 Thumbs.db
 desktop.ini
+/pilextract
 /pilink_analysis
-*.py
+/pilink_analysis
+MuLi参考改进.xlsx
+/pilextract
+b262.txt
+_req_dump.txt
 *.txt
+pilextract/tmp_b39.txt
+tmp_extract.py
+pilextract/tmp_b39.txt
+pilextract/tmp_b39.txt

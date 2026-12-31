@@ -36,7 +36,7 @@ export struct ChangeLogPage {
           .fontColor(this.expanded === index
             ? $r('app.color.brand_primary') : $r('app.color.text_primary'))
 
-        if (entry.current) {
+        if (entry.current && entry.version !== '2.2.1') {
           Text('当前版本')
             .fontSize(9)
             .fontColor($r('app.color.brand_primary'))

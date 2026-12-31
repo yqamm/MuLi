@@ -103,3 +103,23 @@ export function plainCount(value: number): string {
   }
   return result;
 }
+
+/**
+ * 统计数字纯文本（V2.2.2）：把「1.2万播放 / 34弹幕 / 56投币」这类带后缀的文案
+ * 去掉后缀只留数字，配合图标展示（图标本身已经说明含义，不再重复文字）。
+ */
+export function statNum(text: string): string {
+  if (text.length === 0) {
+    return '';
+  }
+  const suffixes: Array<string> = ['播放', '弹幕', '投币', '点赞'];
+  for (let i = 0; i < suffixes.length; i++) {
+    const suffix: string = suffixes[i];
+    const at: number = text.length - suffix.length;
+    if (at > 0 && text.substring(at) === suffix) {
+      const head: string = text.substring(0, at);
+      return head.length > 0 ? head : text;
+    }
+  }
+  return text;
+}

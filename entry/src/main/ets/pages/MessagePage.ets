@@ -1,8 +1,8 @@
 import { HdsNavDestination, ScrollEffectType, hdsMaterial } from '@kit.UIDesignKit';
-import { LengthMetrics } from '@kit.ArkUI';
+import { LengthMetrics, uiMaterial } from '@kit.ArkUI';
 import { pushParamPage } from '../common/AppNav';
 import { MaterialScope } from '../common/Materials';
-import { PAGE_PADDING } from '../common/DesignSpec';
+import { PAGE_PADDING, TITLE_BAR_HEIGHT, TITLE_ICON_HIT, TITLE_ICON_SIZE } from '../common/DesignSpec';
 import {
   MSG_KIND_AT, MSG_KIND_LIKE, MSG_KIND_REPLY, MSG_KIND_SYS, MsgOpenParam, MsgUnread, msgKindSymbol,
   msgKindTitle
@@ -52,16 +52,29 @@ export struct MessagePage {
   @State unread: MsgUnread = new MsgUnread();
   @State loggedIn: boolean = false;
   @StorageLink('loginTick') @Watch('onLoginTick') loginTick: number = 0;
-  /** 右上角「更多」菜单（一键已读 / 一键清空）是否展开 */
-  @State menuVisible: boolean = false;
+  /** 更多菜单沉浸材质是否可用（不可用时降级为系统默认菜单） */
+  @State moreMaterialOn: boolean = false;
   /** 批量操作进行中：避免连点重复请求 */
   @State busy: boolean = false;
+  private moreMaterial: uiMaterial.ImmersiveMaterial | undefined = undefined;
   private scroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
     this.materialLevel = MaterialScope.detectLevel();
     this.loggedIn = AuthService.isLogin();
     this.refreshUnread();
+    try {
+      this.moreMaterialOn = uiMaterial.isImmersiveMaterialSupported();
+      if (this.moreMaterialOn) {
+        this.moreMaterial = new uiMaterial.ImmersiveMaterial({
+          style: uiMaterial.ImmersiveStyle.REGULAR,
+          lightEffect: { color: Color.White }
+        });
+      }
+    } catch (err) {
+      this.moreMaterialOn = false;
+      this.moreMaterial = undefined;
+    }
   }
 
   private onLoginTick(): void {
@@ -111,7 +124,6 @@ export struct MessagePage {
     if (this.busy) {
       return;
     }
-    this.menuVisible = false;
     this.busy = true;
     try {
       await MessageService.markAllRead();
@@ -126,7 +138,6 @@ export struct MessagePage {
 
   /** 一键清空：三类通知逐页删除（系统通知的批量删除接口要 JSON 数组 body，这版不做） */
   private confirmClear(): void {
-    this.menuVisible = false;
     this.getUIContext().showAlertDialog({
       title: '清空全部通知',
       message: '将删除「回复我的 / @我的 / 收到的赞」下所有通知，不影响原视频下的评论。系统通知暂不支持清空。',
@@ -173,96 +184,80 @@ export struct MessagePage {
     }
   }
 
-  /** 右上角「更多」菜单：一键已读 / 一键清空（V2.1.4） */
+  /** 右上角「更多」菜单：一键已读 / 一键清空（V2.1.4；V2.2.0 改为系统 bindMenu + 沉浸光感） */
   @Builder
   moreMenu() {
-    Column({ space: 8 }) {
-      Text('消息操作')
-        .width('100%')
-        .fontSize(12)
-        .fontColor($r('app.color.text_tertiary'))
-        .padding({ left: 4, bottom: 2 })
+    Menu() {
+      MenuItem({ content: '一键已读' })
+        .onClick(() => {
+          if (!this.loggedIn) {
+            this.toast('登录后才能管理消息');
+            return;
+          }
+          this.doMarkRead();
+        })
+      MenuItem({ content: '一键清空' })
+        .onClick(() => {
+          if (!this.loggedIn) {
+            this.toast('登录后才能管理消息');
+            return;
+          }
+          this.confirmClear();
+        })
+    }
+    .font({ size: 15 })
+    .fontColor($r('app.color.text_primary'))
+  }
 
-      Row({ space: 12 }) {
-        Row() {
-          SymbolGlyph($r('sys.symbol.checkmark_circle'))
-            .fontSize(20)
-            .fontColor([$r('app.color.brand_primary')])
-        }
-        .width(36)
-        .height(36)
-        .borderRadius(18)
-        .justifyContent(FlexAlign.Center)
-        .backgroundColor($r('app.color.brand_tint'))
-
-        Column({ space: 2 }) {
-          Text('一键已读')
-            .fontSize(15)
-            .fontColor($r('app.color.text_primary'))
-          Text('四类未读全部标为已读')
-            .fontSize(11)
-            .fontColor($r('app.color.text_tertiary'))
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-      }
-      .width('100%')
-      .padding({ left: 6, right: 6, top: 10, bottom: 10 })
-      .onClick(() => {
-        this.doMarkRead();
-      })
-
-      Divider()
-        .color($r('app.color.divider'))
-        .strokeWidth(0.5)
-
-      Row({ space: 12 }) {
-        Row() {
-          SymbolGlyph($r('sys.symbol.trash'))
-            .fontSize(20)
-            .fontColor([$r('app.color.danger')])
-        }
-        .width(36)
-        .height(36)
-        .borderRadius(18)
-        .justifyContent(FlexAlign.Center)
-        .backgroundColor($r('app.color.bg_field'))
-
-        Column({ space: 2 }) {
-          Text('一键清空')
-            .fontSize(15)
-            .fontColor($r('app.color.danger'))
-          Text('删除三类通知（回复 / @ / 赞），系统通知保留')
-            .fontSize(11)
-            .fontColor($r('app.color.text_tertiary'))
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-      }
-      .width('100%')
-      .padding({ left: 6, right: 6, top: 10, bottom: 10 })
-      .onClick(() => {
-        this.confirmClear();
-      })
-
+  /** 自绘标题行：返回键 + 标题 + 更多（更多挂系统 bindMenu，沉浸光感） */
+  @Builder
+  titleRow() {
+    Row({ space: 8 }) {
+      // 返回键
       Row() {
-        Text('取消')
-          .width('100%')
-          .fontSize(15)
-          .fontColor($r('app.color.text_secondary'))
-          .textAlign(TextAlign.Center)
-          .padding({ top: 12, bottom: 12 })
-          .backgroundColor($r('app.color.bg_field'))
-          .borderRadius(12)
+        SymbolGlyph($r('sys.symbol.chevron_backward'))
+          .fontSize(TITLE_ICON_SIZE - 3)
+          .fontColor([$r('app.color.text_primary')])
       }
-      .margin({ top: 2 })
+      .width(TITLE_ICON_HIT)
+      .height(TITLE_ICON_HIT)
+      .justifyContent(FlexAlign.Center)
+      .borderRadius(TITLE_ICON_HIT / 2)
       .onClick(() => {
-        this.menuVisible = false;
+        if (this.pathStack !== undefined) {
+          this.pathStack.pop();
+        }
       })
+      .accessibilityText('返回')
+
+      // 标题
+      Text('消息')
+        .fontSize(18)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.text_primary'))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+
+      // 更多
+      Row() {
+        SymbolGlyph($r('sys.symbol.ellipsis_circle'))
+          .fontSize(TITLE_ICON_SIZE - 3)
+          .fontColor([$r('app.color.text_primary')])
+      }
+      .width(TITLE_ICON_HIT)
+      .height(TITLE_ICON_HIT)
+      .justifyContent(FlexAlign.Center)
+      .borderRadius(TITLE_ICON_HIT / 2)
+      .bindMenu(this.moreMenu(), {
+        systemMaterial: this.moreMaterialOn ? this.moreMaterial : undefined
+      })
+      .accessibilityText('更多')
     }
     .width('100%')
-    .padding({ left: PAGE_PADDING, right: PAGE_PADDING, top: 12, bottom: 24 })
-    .backgroundColor($r('app.color.bg_page'))
+    .height(TITLE_BAR_HEIGHT)
+    .padding({ left: 12, right: 12 })
+    .alignItems(VerticalAlign.Center)
   }
 
   @Builder
@@ -407,39 +402,15 @@ export struct MessagePage {
         .height('100%')
         .scrollBar(BarState.Off)
         .edgeEffect(EdgeEffect.Spring)
-
-        // bindSheet 锚点：标题栏图标只负责触发，菜单挂在这里
-        Row()
-          .width(1)
-          .height(1)
-          .bindSheet($$this.menuVisible, this.moreMenu(), {
-            height: SheetSize.FIT_CONTENT,
-            dragBar: true,
-            showClose: false
-          })
       }
       .width('100%')
       .height('100%')
     }
     .titleBar({
       content: {
-        title: { mainTitle: '消息' },
-        menu: {
-          value: [
-            {
-              content: {
-                icon: $r('sys.symbol.ellipsis_circle'),
-                label: '更多',
-                action: () => {
-                  if (!this.loggedIn) {
-                    this.toast('登录后才能管理消息');
-                    return;
-                  }
-                  this.menuVisible = true;
-                }
-              }
-            }
-          ]
+        title: { mainTitle: '' },
+        stackBuilder: () => {
+          this.titleRow();
         }
       },
       style: {
@@ -469,7 +440,7 @@ export struct MessagePage {
         }
       }
     })
-    .hideBackButton(false)
+    .hideBackButton(true)
     .bindToScrollable([this.scroller])
     .onShown(() => {
       // 从某类列表返回：那一类在服务端已读，这里重新取一次把角标校正掉

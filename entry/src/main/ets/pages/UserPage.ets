@@ -7,12 +7,18 @@ import {
   DynamicCard,
   FollowTag,
   SpaceArchivePage,
+  SpaceArticle,
+  SpaceArticlePage,
   SpaceBangumi,
   SpaceBangumiPage,
+  SpaceCollectionParam,
+  SpaceSeasonSeries,
+  SpaceSeasonSeriesPage,
   UserSpace,
   VideoCard,
   VideoOpenParam
 } from '../model/BiliModels';
+import { WebLinkParam } from './WebLinkPage';
 import { SpaceService } from '../services/SpaceService';
 import { DynamicService } from '../services/DynamicService';
 import { AuthService } from '../services/AuthService';
@@ -42,7 +48,7 @@ const TAG_SHEET_MAX_HEIGHT: number = 420;
  * 其他用户个人主页（V2.1.2）。
  *
  * 版式参照 D:\YQ\PiliNara 的 member 页与本站我的页（MinePage）：
- * - 顶部是用户个人背景（top_photo_v2 大图）；解析不到时用头像大图铺满；
+ * - 顶部是 UP 主头像渲染扩散：头像放大铺满并重度模糊，作为顶部氛围底色（V2.2.5 末改）；
  * - 资料卡压住背景下沿，含头像 / 昵称 / 等级 / 签名 / UID / IP 属地；
  * - 下方是操作卡与内容切换（动态 / 投稿 / 番剧）。
  *
@@ -52,7 +58,8 @@ const TAG_SHEET_MAX_HEIGHT: number = 420;
  * 版式约定：
  * - 资料卡不锁死头像高度，签名最多三行 —— 简介长一点的 UP 主能看全；
  * - 操作行拆成 关注 | 分组 | 私信 三段，分组只对已关注用户可用；
- * - 内容页签三等分：动态 / 投稿 / 番剧。
+ * - 内容页签五等分胶囊：动态 / 投稿 / 合集 / 系列 / 专栏（V2.2.5）；
+ * - 主页内搜索：右上角搜索按钮打开该 UP 主的二级搜索页（与 PiliNara 的 memberSearch 一致）。
  */
 @Component
 export struct UserPage {
@@ -68,14 +75,33 @@ export struct UserPage {
   };
   /** 内容是否已滚离顶部：路由壳据此切换标题行底色 */
   @Link scrolled: boolean;
+  /** 关注态：与路由壳共用（收起后的标题栏也要显示关注按钮，V2.2.5） */
+  @Link followedUi: boolean;
+  /** 关注操作进行中：避免连点重复提交（与路由壳共用） */
+  @Link followBusy: boolean;
   /** 全局显示 IP 属地（默认开） */
   @StorageLink(AppPrefs.KEY_SHOW_IP) showIpLocation: boolean = true;
   @State space: UserSpace = new UserSpace();
   @State dynamics: Array<DynamicCard> = [];
   @State archives: Array<VideoCard> = [];
   @State bangumi: Array<SpaceBangumi> = [];
-  /** 0 = 动态，1 = 投稿，2 = 番剧 */
+  /** 0 = 动态，1 = 投稿，2 = 合集，3 = 系列，4 = 专栏 */
   @State activeTab: number = 0;
+  /** 投稿排序：'pubdate' 最新发布 / 'click' 最多播放 */
+  @State archiveOrder: string = 'pubdate';
+  /** 合集 / 系列（seasons_series_list 一次返回两边，这里拆开存） */
+  @State seasons: Array<SpaceSeasonSeries> = [];
+  @State seriesList: Array<SpaceSeasonSeries> = [];
+  @State ssLoaded: boolean = false;
+  @State ssLoading: boolean = false;
+  @State ssHasMore: boolean = false;
+  /** 专栏文章 */
+  @State articles: Array<SpaceArticle> = [];
+  @State articleLoaded: boolean = false;
+  @State articleLoading: boolean = false;
+  @State articleHasMore: boolean = false;
+  /** 页签胶囊宽度（实测）与当前选中项 */
+  @State tabBarW: number = 0;
   @State loading: boolean = true;
   @State errorText: string = '';
   @State archiveLoading: boolean = false;
@@ -84,8 +110,6 @@ export struct UserPage {
   @State bangumiHasMore: boolean = true;
   /** 目标用户把追番列表设成了隐私（接口 code 53013） */
   @State bangumiRestricted: boolean = false;
-  /** 关注操作进行中：避免连点重复提交 */
-  @State followBusy: boolean = false;
   /** 分组底部面板 */
   @State tagSheetVisible: boolean = false;
   @State tags: Array<FollowTag> = [];
@@ -99,6 +123,8 @@ export struct UserPage {
   private sheetMaterial: uiMaterial.ImmersiveMaterial | undefined = undefined;
   private archivePage: number = 0;
   private bangumiPage: number = 0;
+  private ssPage: number = 0;
+  private articlePage: number = 0;
 
   aboutToAppear(): void {
     this.initSheetMaterial();
@@ -126,6 +152,7 @@ export struct UserPage {
     try {
       const bundle = await SpaceService.bundle(this.mid);
       this.space = bundle.space;
+      this.followedUi = bundle.space.followed;
       this.dynamics = bundle.dynamics;
       this.onLoaded(this.space.name);
     } catch (err) {
@@ -153,7 +180,8 @@ export struct UserPage {
     this.archiveLoading = true;
     const nextPage: number = append ? this.archivePage + 1 : 1;
     try {
-      const page: SpaceArchivePage = await SpaceService.archives(this.mid, nextPage, ARCHIVE_PAGE_SIZE);
+      const page: SpaceArchivePage = await SpaceService.archives(this.mid, nextPage, ARCHIVE_PAGE_SIZE,
+        this.archiveOrder);
       this.archivePage = nextPage;
       this.archiveHasMore = page.hasMore;
       this.archives = append ? this.archives.concat(page.cards) : page.cards;
@@ -194,6 +222,88 @@ export struct UserPage {
     }
   }
 
+  /** 切换投稿排序：清空重拉第一页 */
+  private pickArchiveOrder(order: string): void {
+    if (this.archiveOrder === order || this.archiveLoading) {
+      return;
+    }
+    this.archiveOrder = order;
+    this.archivePage = 0;
+    this.archives = [];
+    this.archiveHasMore = true;
+    this.loadArchives(false);
+  }
+
+  /** 切到合集 / 系列页时懒加载（两边共用一个接口，一次拉齐） */
+  private async ensureSeasonsSeries(): Promise<void> {
+    if (this.ssLoaded || this.ssLoading) {
+      return;
+    }
+    await this.loadSeasonsSeries(false);
+  }
+
+  private async loadSeasonsSeries(append: boolean): Promise<void> {
+    if (this.ssLoading) {
+      return;
+    }
+    if (append && !this.ssHasMore) {
+      return;
+    }
+    this.ssLoading = true;
+    const nextPage: number = append ? this.ssPage + 1 : 1;
+    try {
+      const page: SpaceSeasonSeriesPage = await SpaceService.seasonsSeries(this.mid, nextPage, 10);
+      this.ssPage = nextPage;
+      this.ssHasMore = page.hasMore;
+      this.ssLoaded = true;
+      const seasons: Array<SpaceSeasonSeries> = [];
+      const series: Array<SpaceSeasonSeries> = [];
+      for (let i = 0; i < page.items.length; i++) {
+        if (page.items[i].kind === 'series') {
+          series.push(page.items[i]);
+        } else {
+          seasons.push(page.items[i]);
+        }
+      }
+      this.seasons = append ? this.seasons.concat(seasons) : seasons;
+      this.seriesList = append ? this.seriesList.concat(series) : series;
+    } catch (err) {
+      this.notify(`合集加载失败：${String(err)}`);
+    } finally {
+      this.ssLoading = false;
+    }
+  }
+
+  /** 切到专栏页时懒加载 */
+  private async ensureArticles(): Promise<void> {
+    if (this.articleLoaded || this.articleLoading) {
+      return;
+    }
+    await this.loadArticles(false);
+  }
+
+  private async loadArticles(append: boolean): Promise<void> {
+    if (this.articleLoading) {
+      return;
+    }
+    if (append && !this.articleHasMore) {
+      return;
+    }
+    this.articleLoading = true;
+    const nextPage: number = append ? this.articlePage + 1 : 1;
+    try {
+      const page: SpaceArticlePage = await SpaceService.articles(this.mid, nextPage, 20);
+      this.articlePage = nextPage;
+      this.articleHasMore = page.hasMore;
+      this.articleLoaded = true;
+      this.articles = append ? this.articles.concat(page.items) : page.items;
+    } catch (err) {
+      this.notify(`专栏加载失败：${String(err)}`);
+    } finally {
+      this.articleLoading = false;
+    }
+  }
+
   private notify(message: string): void {
     try {
       this.getUIContext().getPromptAction().showToast({ message: message, duration: 1600 });
@@ -215,20 +325,17 @@ export struct UserPage {
   @Builder
   coverLayer() {
     Stack({ alignContent: Alignment.TopStart }) {
-      if (this.space.cover.length > 0) {
-        Image(this.space.cover)
-          .width('100%')
-          .height('100%')
-          .objectFit(ImageFit.Cover)
-          .alt($r('app.color.brand_soft'))
-          .draggable(false)
-      } else if (this.space.face.length > 0) {
-        // 没有空间背景图时用用户头像大图铺满；头像像素不够，加模糊避免放大后发糊
+      if (this.space.face.length > 0) {
+        // V2.2.5 末改：背景改为 UP 主头像渲染扩散。
+        // 头像本身像素小，直接放大铺满会糊，这里放大后重模糊做氛围底色，
+        // 颜色取自头像本身，每个 UP 主的主页背景都不一样（参考 PiliNara 的封面处理思路）。
         Image(this.space.face)
           .width('100%')
           .height('100%')
           .objectFit(ImageFit.Cover)
-          .blur(18)
+          .blur(48)
+          .scale({ x: 1.3, y: 1.3 })
+          .opacity(0.85)
           .alt($r('app.color.brand_soft'))
           .draggable(false)
       } else {
@@ -245,14 +352,12 @@ export struct UserPage {
           })
       }
 
-      // 顶部压暗：标题栏与状态栏图标压在图上时依然可读
+      // 封面整体蒙一层浅色（深色主题为深色）薄雾，标题栏图标统一用 text_primary 压在上面才看得清
+      // （与 PiliNara 的封面提亮逻辑一致，V2.2.5 二次修正）
       Column()
         .width('100%')
-        .height(96)
-        .linearGradient({
-          angle: 180,
-          colors: [['#33000000', 0.0], ['#00000000', 1.0]]
-        })
+        .height('100%')
+        .backgroundColor($r('app.color.cover_veil'))
     }
     .width('100%')
     .height(this.coverHeight())
@@ -404,15 +509,17 @@ export struct UserPage {
       this.notify('请先登录后再关注');
       return;
     }
-    const next: boolean = !this.space.followed;
+    const next: boolean = !this.followedUi;
     this.followBusy = true;
     // 乐观更新，失败回滚
     this.space.followed = next;
+    this.followedUi = next;
     try {
       await SpaceService.setFollow(this.mid, next);
       this.notify(next ? '已关注' : '已取消关注');
     } catch (err) {
       this.space.followed = !next;
+      this.followedUi = !next;
       this.notify(err instanceof Error ? err.message : '关注操作失败');
     } finally {
       this.followBusy = false;
@@ -421,7 +528,7 @@ export struct UserPage {
 
   /** 打开分组面板：先拉一次分组列表（未登录 / 未关注直接拒绝） */
   private async openTagSheet(): Promise<void> {
-    if (!this.space.followed) {
+    if (!this.followedUi) {
       this.notify('关注后才能设置分组');
       return;
     }
@@ -461,30 +568,6 @@ export struct UserPage {
     }
   }
 
-  @Builder
-  actionButton(icon: Resource, label: string, enabled: boolean, primary: boolean,
-    tap: () => void) {
-    Row({ space: 5 }) {
-      SymbolGlyph(icon)
-        .fontSize(14)
-        .fontColor([this.actionColor(enabled, primary)])
-      Text(label)
-        .fontSize(14)
-        .fontColor(this.actionColor(enabled, primary))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-    }
-    .layoutWeight(1)
-    .height(38)
-    .justifyContent(FlexAlign.Center)
-    .backgroundColor(this.actionBg(enabled, primary))
-    .borderRadius(19)
-    .opacity(enabled ? 1 : 0.45)
-    .onClick(() => {
-      tap();
-    })
-  }
-
   /** 未关注时把「分组」「私信」标灰：底与字都退到三级色 */
   private actionColor(enabled: boolean, primary: boolean): Resource {
     if (!enabled) {
@@ -500,40 +583,20 @@ export struct UserPage {
     return primary ? $r('app.color.brand_primary') : $r('app.color.bg_field');
   }
 
-  @Builder
-  actionCard() {
-    Row({ space: 8 }) {
-      this.actionButton(this.space.followed ? $r('sys.symbol.checkmark') : $r('sys.symbol.plus'),
-        this.space.followed ? '已关注' : '关注', true, !this.space.followed, () => {
-          this.toggleFollow();
-        })
-
-      this.actionButton($r('sys.symbol.square_grid_2x2'), '分组', this.space.followed, false, () => {
-        this.openTagSheet();
-      })
-
-      this.actionButton($r('sys.symbol.ellipsis_message'), '私信', this.space.followed, false, () => {
-        if (!this.space.followed) {
-          this.notify('关注后才能私信');
-          return;
-        }
-        this.notify('私信：待接入');
-      })
-    }
-    .width('100%')
-    .padding(10)
-    .backgroundColor($r('app.color.bg_card'))
-    .borderRadius(CARD_RADIUS)
-  }
-
   // ---------- 内容切换 ----------
 
   private tabLabel(index: number): string {
     if (index === 1) {
-      return `投稿 ${this.archiveCount()}`;
+      return '投稿';
     }
     if (index === 2) {
-      return '番剧';
+      return '合集';
+    }
+    if (index === 3) {
+      return '系列';
+    }
+    if (index === 4) {
+      return '专栏';
     }
     return '动态';
   }
@@ -545,46 +608,250 @@ export struct UserPage {
     this.activeTab = index;
     if (index === 1) {
       this.ensureArchives();
-    } else if (index === 2) {
-      this.ensureBangumi();
+    } else if (index === 2 || index === 3) {
+      this.ensureSeasonsSeries();
+    } else if (index === 4) {
+      this.ensureArticles();
     }
   }
 
-  /** 三等分页签：每个占 1/3 宽，选中态用品牌色下划线 + 加粗 */
+  /** 胶囊每格宽度（扣除轨道左右 2vp 内边距后五等分） */
+  private tabItemW(): number {
+    return this.tabBarW > 0 ? (this.tabBarW - 4) / 5 : 0;
+  }
+
+  /** 五等分胶囊页签：动态 / 投稿 / 合集 / 系列 / 专栏（V2.2.5） */
   @Builder
-  tabItem(index: number) {
-    Column({ space: 6 }) {
-      Text(this.tabLabel(index))
-        .fontSize(14)
-        .fontWeight(this.activeTab === index ? FontWeight.Medium : FontWeight.Normal)
-        .fontColor(this.activeTab === index ? $r('app.color.text_primary') : $r('app.color.text_secondary'))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
+  tabStrip() {
+    Stack({ alignContent: Alignment.TopStart }) {
       Row()
-        .width(this.activeTab === index ? 20 : 0)
-        .height(3)
-        .borderRadius(2)
+        .width(this.tabItemW())
+        .height(28)
+        .borderRadius(14)
         .backgroundColor($r('app.color.brand_primary'))
+        .position({ x: 2 + this.activeTab * this.tabItemW(), y: 4 })
+        .animation({ duration: 200, curve: Curve.EaseOut })
+        .hitTestBehavior(HitTestMode.None)
+
+      Row() {
+        ForEach([0, 1, 2, 3, 4], (index: number) => {
+          Text(this.tabLabel(index))
+            .fontSize(14)
+            .fontWeight(this.activeTab === index ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.activeTab === index ? $r('app.color.text_on_brand') : $r('app.color.text_secondary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .textAlign(TextAlign.Center)
+            .layoutWeight(1)
+            .height(36)
+            .onClick(() => {
+              this.pickTab(index);
+            })
+        }, (index: number) => `tab_${index}`)
+      }
+      .width('100%')
+      .height(36)
     }
-    .layoutWeight(1)
-    .height(44)
-    .justifyContent(FlexAlign.Center)
+    .width('100%')
+    .height(36)
+    .backgroundColor($r('app.color.bg_field'))
+    .borderRadius(18)
+    .onAreaChange((_oldArea: Area, newArea: Area) => {
+      const width: number = Number(newArea.width);
+      if (width > 0) {
+        this.tabBarW = width;
+      }
+    })
+  }
+
+  // ---------- 投稿排序 / 合集 / 系列 / 专栏 ----------
+
+  @Builder
+  archiveSortRow() {
+    Row() {
+      ForEach(['pubdate', 'click'], (order: string) => {
+        Text(order === 'pubdate' ? '最新发布' : '最多播放')
+          .fontSize(13)
+          .fontWeight(this.archiveOrder === order ? FontWeight.Medium : FontWeight.Normal)
+          .fontColor(this.archiveOrder === order ? $r('app.color.brand_primary') : $r('app.color.text_secondary'))
+          .textAlign(TextAlign.Center)
+          .layoutWeight(1)
+          .height(30)
+          .backgroundColor(this.archiveOrder === order ? $r('app.color.brand_tint') : Color.Transparent)
+          .borderRadius(15)
+          .onClick(() => {
+            this.pickArchiveOrder(order);
+          })
+      }, (order: string) => order)
+    }
+    .width('100%')
+    .padding(2)
+    .backgroundColor($r('app.color.bg_field'))
+    .borderRadius(17)
+  }
+
+  private openCollection(kind: string, item: SpaceSeasonSeries): void {
+    if (this.pathStack === undefined) {
+      return;
+    }
+    pushParamPage(this.pathStack, 'spaceCollection',
+      new SpaceCollectionParam(this.mid, kind, item.id, item.title, item.cover, item.total));
+  }
+
+  private openArticle(item: SpaceArticle): void {
+    if (this.pathStack === undefined) {
+      return;
+    }
+    const param: WebLinkParam = new WebLinkParam();
+    param.url = `https://www.bilibili.com/read/cv${item.id}`;
+    param.title = item.title;
+    pushParamPage(this.pathStack, 'webLink', param);
+  }
+
+  @Builder
+  collectionCard(kind: string, item: SpaceSeasonSeries) {
+    Row({ space: 10 }) {
+      Image(item.cover)
+        .width(120)
+        .height(68)
+        .objectFit(ImageFit.Cover)
+        .borderRadius(8)
+        .alt($r('app.color.bg_field'))
+        .draggable(false)
+
+      Column({ space: 5 }) {
+        Text(item.title)
+          .fontSize(14)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+        Text(item.total > 0 ? `共 ${item.total} 个视频` : (kind === 'season' ? '合集' : '系列'))
+          .fontSize(11)
+          .fontColor($r('app.color.text_tertiary'))
+          .width('100%')
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+    }
+    .width('100%')
+    .padding({ top: 8, bottom: 8 })
+    .alignItems(VerticalAlign.Top)
     .onClick(() => {
-      this.pickTab(index);
+      this.openCollection(kind, item);
     })
   }
 
   @Builder
-  tabStrip() {
-    Row() {
-      this.tabItem(0)
-      this.tabItem(1)
-      this.tabItem(2)
+  collectionList(kind: string, items: Array<SpaceSeasonSeries>, label: string) {
+    Column() {
+      if (items.length === 0) {
+        Row({ space: 8 }) {
+          if (this.ssLoading) {
+            LoadingProgress()
+              .width(22)
+              .height(22)
+              .color($r('app.color.brand_primary'))
+          }
+          Text(this.ssLoading ? `正在加载${label}` : `TA 还没有${label}`)
+            .fontSize(13)
+            .fontColor($r('app.color.text_tertiary'))
+        }
+        .width('100%')
+        .padding({ top: 32, bottom: 32 })
+        .justifyContent(FlexAlign.Center)
+      } else {
+        ForEach(items, (item: SpaceSeasonSeries) => {
+          this.collectionCard(kind, item)
+        }, (item: SpaceSeasonSeries) => `${kind}_${item.id}`)
+
+        this.sectionFooter(this.ssLoading, this.ssHasMore, label, () => {
+          this.loadSeasonsSeries(true);
+        })
+      }
     }
     .width('100%')
-    .padding({ top: 4 })
-    .backgroundColor($r('app.color.bg_card'))
-    .borderRadius(CARD_RADIUS)
+    .alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  seasonSection() {
+    this.collectionList('season', this.seasons, '合集')
+  }
+
+  @Builder
+  seriesSection() {
+    this.collectionList('series', this.seriesList, '系列')
+  }
+
+  @Builder
+  articleSection() {
+    Column() {
+      if (this.articles.length === 0) {
+        Row({ space: 8 }) {
+          if (this.articleLoading) {
+            LoadingProgress()
+              .width(22)
+              .height(22)
+              .color($r('app.color.brand_primary'))
+          }
+          Text(this.articleLoading ? '正在加载专栏' : 'TA 还没有专栏')
+            .fontSize(13)
+            .fontColor($r('app.color.text_tertiary'))
+        }
+        .width('100%')
+        .padding({ top: 32, bottom: 32 })
+        .justifyContent(FlexAlign.Center)
+      } else {
+        ForEach(this.articles, (item: SpaceArticle) => {
+          Row({ space: 10 }) {
+            Column({ space: 5 }) {
+              Text(item.title)
+                .fontSize(14)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('app.color.text_primary'))
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+              Row({ space: 10 }) {
+                Text(`阅读 ${item.viewText}`)
+                  .fontSize(11)
+                  .fontColor($r('app.color.text_tertiary'))
+                Text(`评论 ${item.replyText}`)
+                  .fontSize(11)
+                  .fontColor($r('app.color.text_tertiary'))
+              }
+              .width('100%')
+            }
+            .layoutWeight(1)
+            .alignItems(HorizontalAlign.Start)
+
+            if (item.cover.length > 0) {
+              Image(item.cover)
+                .width(112)
+                .height(63)
+                .objectFit(ImageFit.Cover)
+                .borderRadius(8)
+                .alt($r('app.color.bg_field'))
+                .draggable(false)
+            }
+          }
+          .width('100%')
+          .padding({ top: 8, bottom: 8 })
+          .alignItems(VerticalAlign.Top)
+          .onClick(() => {
+            this.openArticle(item);
+          })
+        }, (item: SpaceArticle) => `art_${item.id}`)
+
+        this.sectionFooter(this.articleLoading, this.articleHasMore, '专栏', () => {
+          this.loadArticles(true);
+        })
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
   }
 
   // ---------- 动态 ----------
@@ -679,7 +946,8 @@ export struct UserPage {
 
   @Builder
   archiveSection() {
-    Column() {
+    Column({ space: 12 }) {
+      this.archiveSortRow()
       if (this.archives.length === 0) {
         Row({ space: 8 }) {
           if (this.archiveLoading) {
@@ -1110,19 +1378,94 @@ export struct UserPage {
     pushParamPage(this.pathStack, 'video', new VideoOpenParam(card.bvid, card.aid, card.cid));
   }
 
-  build() {
+  // ---------- 版式 ----------
+
+  @Builder
+  headerBlock() {
+    Stack({ alignContent: Alignment.TopStart }) {
+      this.coverLayer()
+      Column() {
+        this.profileCard()
+      }
+      .width('100%')
+      .position({ x: 0, y: this.coverHeight() - CARD_LIFT })
+    }
+    .width('100%')
+    .height(this.coverHeight() - CARD_LIFT + this.profileHeight)
+  }
+
+  @Builder
+  actionCard() {
+    Row({ space: 8 }) {
+      Row({ space: 5 }) {
+        SymbolGlyph(this.followedUi ? $r('sys.symbol.checkmark') : $r('sys.symbol.plus'))
+          .fontSize(14)
+          .fontColor([this.actionColor(true, !this.followedUi)])
+        Text(this.followedUi ? '已关注' : '关注')
+          .fontSize(14)
+          .fontColor(this.actionColor(true, !this.followedUi))
+          .maxLines(1)
+      }
+      .layoutWeight(1)
+      .height(38)
+      .justifyContent(FlexAlign.Center)
+      .backgroundColor(this.actionBg(true, !this.followedUi))
+      .borderRadius(19)
+      .onClick(() => {
+        this.toggleFollow();
+      })
+
+      Row({ space: 5 }) {
+        SymbolGlyph($r('sys.symbol.square_grid_2x2'))
+          .fontSize(14)
+          .fontColor([this.actionColor(this.followedUi, false)])
+        Text('分组')
+          .fontSize(14)
+          .fontColor(this.actionColor(this.followedUi, false))
+      }
+      .layoutWeight(1)
+      .height(38)
+      .justifyContent(FlexAlign.Center)
+      .backgroundColor(this.actionBg(this.followedUi, false))
+      .borderRadius(19)
+      .opacity(this.followedUi ? 1 : 0.45)
+      .onClick(() => {
+        this.openTagSheet();
+      })
+
+      Row({ space: 5 }) {
+        SymbolGlyph($r('sys.symbol.ellipsis_message'))
+          .fontSize(14)
+          .fontColor([this.actionColor(this.followedUi, false)])
+        Text('私信')
+          .fontSize(14)
+          .fontColor(this.actionColor(this.followedUi, false))
+      }
+      .layoutWeight(1)
+      .height(38)
+      .justifyContent(FlexAlign.Center)
+      .backgroundColor(this.actionBg(this.followedUi, false))
+      .borderRadius(19)
+      .opacity(this.followedUi ? 1 : 0.45)
+      .onClick(() => {
+        if (!this.followedUi) {
+          this.notify('关注后才能私信');
+          return;
+        }
+        this.notify('私信：待接入');
+      })
+    }
+    .width('100%')
+    .padding(10)
+    .backgroundColor($r('app.color.bg_card'))
+    .borderRadius(CARD_RADIUS)
+  }
+
+  @Builder
+  normalLayout() {
     Scroll(this.scroller) {
       Column({ space: 12 }) {
-        Stack({ alignContent: Alignment.TopStart }) {
-          this.coverLayer()
-          Column() {
-            this.profileCard()
-          }
-          .width('100%')
-          .position({ x: 0, y: this.coverHeight() - CARD_LIFT })
-        }
-        .width('100%')
-        .height(this.coverHeight() - CARD_LIFT + this.profileHeight)
+        this.headerBlock()
 
         Column({ space: 12 }) {
           this.actionCard()
@@ -1131,8 +1474,12 @@ export struct UserPage {
             this.dynamicSection()
           } else if (this.activeTab === 1) {
             this.archiveSection()
+          } else if (this.activeTab === 2) {
+            this.seasonSection()
+          } else if (this.activeTab === 3) {
+            this.seriesSection()
           } else {
-            this.bangumiSection()
+            this.articleSection()
           }
         }
         .width('100%')
@@ -1158,8 +1505,10 @@ export struct UserPage {
       }
       if (this.activeTab === 1) {
         this.loadArchives(true);
-      } else if (this.activeTab === 2) {
-        this.loadBangumi(true);
+      } else if (this.activeTab === 2 || this.activeTab === 3) {
+        this.loadSeasonsSeries(true);
+      } else if (this.activeTab === 4) {
+        this.loadArticles(true);
       }
     })
     .bindSheet($$this.tagSheetVisible, this.tagSheet(), {
@@ -1168,5 +1517,9 @@ export struct UserPage {
       showClose: false,
       systemMaterial: this.sheetMaterialOn ? this.sheetMaterial : undefined
     })
+  }
+
+  build() {
+    this.normalLayout()
   }
 }

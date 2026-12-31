@@ -2,13 +2,14 @@ import { emptyVideoCard, VideoCard } from '../model/BiliModels';
 import { PAGE_PADDING } from '../common/DesignSpec';
 import { durationText, pubDateText } from '../common/Format';
 import { AppPrefs } from '../services/AppPrefs';
+import { VideoStats } from './VideoStats';
 
 /**
  * 视频卡片（推荐流 / 排行榜共用）。
  *
  * 统一的「三行信息」结构（V2.0.3）：
  *   a. 标题（单行，超出省略）
- *   b. 竖屏标记（仅竖屏视频）+ 播放量 + 弹幕数
+ *   b. 竖屏标记（仅竖屏视频）+ 播放量 + 弹幕数 + 投币数（V2.2.2：图标 + 数字）
  *   c. 已关注标记 + UP 主名 + 发布日期 yy/MM/dd + 更多三点（占位）
  * 封面保留角标（排行榜名次 / 推荐理由）与右下角时长。
  *
@@ -25,6 +26,15 @@ export struct VideoCardView {
   @Prop compact: boolean = false;
   /** 0 = 过长隐藏，1 = 循环滚动（设置页写入，这里订阅即时生效） */
   @StorageLink(AppPrefs.KEY_AUTHOR_NAME_MODE) authorNameMode: number = 0;
+  /** 条目入场特效（V2.2.4 补充）：0 关闭 / 1 淡入上浮 / 2 缩放淡入 */
+  @StorageLink(AppPrefs.KEY_ENTRY_ANIM) @Watch('onEntryAnimPref') entryAnim: number = 0;
+  @State enterOpacity: number = 1;
+  @State enterOffsetY: number = 0;
+  @State enterScale: number = 1;
+  /** 卡片当前是否在可视区内（进入可视区时重放入场特效） */
+  private entryShown: boolean = false;
+  /** 已排队的动画首帧等待中，避免 onAppear 与可见性回调重复触发 */
+  private entryAnimPending: boolean = false;
   /** 点击卡片：进入播放页 */
   onCardTap: (card: VideoCard) => void = () => {
   };
@@ -37,6 +47,77 @@ export struct VideoCardView {
    */
   onCardLongPress: (card: VideoCard) => void = () => {
   };
+
+  aboutToAppear(): void {
+    // 首帧前置为入场初值，避免先闪一下再动
+    this.applyEntryInitial();
+  }
+
+  /** 按当前设置把卡片置为入场初态 */
+  private applyEntryInitial(): void {
+    if (this.entryAnim === 1) {
+      this.enterOpacity = 0;
+      this.enterOffsetY = 14;
+      this.enterScale = 1;
+    } else if (this.entryAnim === 2) {
+      this.enterOpacity = 0;
+      this.enterOffsetY = 0;
+      this.enterScale = 0.94;
+    } else {
+      this.enterOpacity = 1;
+      this.enterOffsetY = 0;
+      this.enterScale = 1;
+    }
+  }
+
+  private startEntryAnim(): void {
+    if (this.entryAnim === 0) {
+      return;
+    }
+    if (this.enterOpacity === 1 && this.enterOffsetY === 0 && this.enterScale === 1) {
+      return;
+    }
+    if (this.entryAnimPending) {
+      return;
+    }
+    this.entryAnimPending = true;
+    // 先让初态落到帧上，下一帧再补间，否则初值与动画在同一帧会看不到过渡
+    setTimeout(() => {
+      this.entryAnimPending = false;
+      if (this.entryAnim === 0) {
+        this.applyEntryInitial();
+        return;
+      }
+      this.getUIContext().animateTo({ duration: 280, curve: Curve.EaseOut }, () => {
+        this.enterOpacity = 1;
+        this.enterOffsetY = 0;
+        this.enterScale = 1;
+      });
+    }, 16);
+  }
+
+  /** 设置变化：重置到新特效初态；卡片当前可见时立即重放 */
+  private onEntryAnimPref(): void {
+    this.entryAnimPending = false;
+    this.applyEntryInitial();
+    if (this.entryShown) {
+      this.startEntryAnim();
+    }
+  }
+
+  /** 可视区变化：进入可视区时播放入场特效，离开时复位以便下次重新进入再播 */
+  private onEntryVisible(visible: boolean): void {
+    if (visible) {
+      if (this.entryShown) {
+        return;
+      }
+      this.entryShown = true;
+      this.applyEntryInitial();
+      this.startEntryAnim();
+    } else {
+      this.entryShown = false;
+    }
+  }
 
   private titleSize(): number {
     return this.compact ? 13 : 14;
@@ -120,7 +201,7 @@ export struct VideoCardView {
           this.onCardTap(this.card);
         })
 
-      // b. 竖屏提示 + 播放量 + 弹幕数
+      // b. 竖屏提示 + 播放量 / 弹幕数 / 投币数（V2.2.2 起一律图标 + 数字）
       Row({ space: 5 }) {
         if (this.card.vertical) {
           Text('竖屏')
@@ -129,24 +210,18 @@ export struct VideoCardView {
             .padding({ left: 4, right: 4, top: 1, bottom: 1 })
             .backgroundColor($r('app.color.brand_tint'))
             .borderRadius(3)
+            .flexShrink(0)
         }
-        if (this.card.viewText.length > 0) {
-          Text(this.card.viewText)
-            .fontSize(this.subSize())
-            .fontColor($r('app.color.text_tertiary'))
-            .maxLines(1)
-        }
-        if (this.card.danmuText.length > 0) {
-          Text('·')
-            .fontSize(this.subSize())
-            .fontColor($r('app.color.text_tertiary'))
-          Text(this.card.danmuText)
-            .fontSize(this.subSize())
-            .fontColor($r('app.color.text_tertiary'))
-            .maxLines(1)
-            .layoutWeight(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-        }
+        VideoStats({
+          play: this.card.viewText,
+          danmu: this.card.danmuText,
+          coin: this.card.coinText ?? '',
+          iconSize: this.compact ? 10 : 11,
+          textSize: this.subSize(),
+          tint: $r('app.color.text_tertiary'),
+          gap: 6
+        })
+          .layoutWeight(1)
       }
       .width('100%')
       .margin({ top: 3 })
@@ -232,6 +307,16 @@ export struct VideoCardView {
       : { left: PAGE_PADDING, right: PAGE_PADDING })
     .margin({ bottom: this.compact ? 14 : 16 })
     .alignItems(HorizontalAlign.Start)
+    .opacity(this.enterOpacity)
+    .translate({ y: this.enterOffsetY })
+    .scale({ x: this.enterScale, y: this.enterScale })
+    .onVisibleAreaChange([0.0, 0.05], (isExpanding: boolean, currentRatio: number) => {
+      if (isExpanding && currentRatio > 0) {
+        this.onEntryVisible(true);
+      } else if (!isExpanding && currentRatio <= 0.0) {
+        this.onEntryVisible(false);
+      }
+    })
     // 长按整卡弹操作菜单。手势挂在最外层 Column 上：封面 / 标题 / 信息行都在热区内，
     // 抬起后子节点还会补发一次 click，父级用 menuGuardAt 拦掉（见 HomePage）。
     .gesture(LongPressGesture({ repeat: false, duration: 420 })

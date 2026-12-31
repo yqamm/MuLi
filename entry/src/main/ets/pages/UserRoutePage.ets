@@ -2,6 +2,10 @@ import { HdsNavDestination, hdsMaterial } from '@kit.UIDesignKit';
 import { MaterialScope } from '../common/Materials';
 import { TITLE_BAR_HEIGHT } from '../common/DesignSpec';
 import { UserPage } from './UserPage';
+import { pushParamPage } from '../common/AppNav';
+import { AuthService } from '../services/AuthService';
+import { SpaceService } from '../services/SpaceService';
+import { UserSearchParam } from '../model/BiliModels';
 import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
@@ -39,6 +43,9 @@ export struct UserRoutePage {
   @State slideX: number = 0;
   @State scrolled: boolean = false;
   @State userName: string = '';
+  /** 关注态 / 操作中：与 UserPage 共用（收起后的标题栏也要显示关注按钮） */
+  @State followedUi: boolean = false;
+  @State followBusy: boolean = false;
   private scroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
@@ -59,16 +66,35 @@ export struct UserRoutePage {
     return this.getUIContext().getHostContext() as common.UIAbilityContext;
   }
 
-  /** 搜索该 UP 主的视频：带昵称进搜索页，搜索页首屏直接出结果 */
+  /** 主页内搜索：打开该 UP 主的二级搜索页（与 PiliNara 的 memberSearch 一致） */
   private searchThisUser(): void {
-    if (this.pathStack === undefined) {
+    if (this.mid <= 0) {
       return;
     }
-    if (this.userName.length === 0) {
-      this.toast('昵称还没加载好，稍后再试');
+    pushParamPage(this.pathStack, 'userSearch', new UserSearchParam(this.mid, this.userName));
+  }
+
+  /** 收起标题栏里的关注按钮：与 UserPage 共用关注态 */
+  private async toggleFollow(): Promise<void> {
+    if (this.followBusy) {
       return;
     }
-    this.pathStack.pushPathByName('search', this.userName);
+    if (!AuthService.isLogin()) {
+      this.toast('请先登录后再关注');
+      return;
+    }
+    const next: boolean = !this.followedUi;
+    this.followBusy = true;
+    this.followedUi = next;
+    try {
+      await SpaceService.setFollow(this.mid, next);
+      this.toast(next ? '已关注' : '已取消关注');
+    } catch (err) {
+      this.followedUi = !next;
+      this.toast(err instanceof Error ? err.message : '关注操作失败');
+    } finally {
+      this.followBusy = false;
+    }
   }
 
   /** 分享 UP 主主页 */
@@ -111,19 +137,22 @@ export struct UserRoutePage {
     ] as Array<NavDestinationTransition>;
   }
 
+  /** 标题栏是否收起：内容滚离封面后切到实底样式 */
+  private collapsed(): boolean {
+    return this.scrolled;
+  }
+
   @Builder
   glyphButton(icon: Resource, tip: string, tap: () => void) {
     Row() {
       SymbolGlyph(icon)
         .fontSize(MENU_ICON_SIZE)
-        .fontColor([this.scrolled ? $r('app.color.text_primary') : Color.White])
+        .fontColor([$r('app.color.text_primary')])
     }
     .width(MENU_ICON_HIT)
     .height(MENU_ICON_HIT)
     .justifyContent(FlexAlign.Center)
-    .backgroundColor(this.scrolled ? $r('app.color.bg_field') : '#F2FFFFFF')
-    .borderRadius(MENU_ICON_HIT / 2)
-    .border({ width: 0.5, color: '#1A000000' })
+    .backgroundColor(Color.Transparent)
     .onClick(() => {
       tap();
     })
@@ -135,18 +164,38 @@ export struct UserRoutePage {
     Row() {
       SymbolGlyph($r('sys.symbol.chevron_backward'))
         .fontSize(MENU_ICON_SIZE)
-        .fontColor([this.scrolled ? $r('app.color.text_primary') : Color.White])
+        .fontColor([$r('app.color.text_primary')])
     }
     .width(MENU_ICON_HIT)
     .height(MENU_ICON_HIT)
     .justifyContent(FlexAlign.Center)
-    .backgroundColor(this.scrolled ? $r('app.color.bg_field') : '#F2FFFFFF')
-    .borderRadius(MENU_ICON_HIT / 2)
-    .border({ width: 0.5, color: '#1A000000' })
+    .backgroundColor(Color.Transparent)
     .onClick(() => {
       tap();
     })
     .accessibilityText('返回')
+  }
+
+  /** 收起标题栏里的关注按钮（56×28 r14） */
+  @Builder
+  followChip() {
+    Row({ space: 4 }) {
+      SymbolGlyph(this.followedUi ? $r('sys.symbol.checkmark') : $r('sys.symbol.plus'))
+        .fontSize(13)
+        .fontColor([this.followedUi ? $r('app.color.text_primary') : $r('app.color.text_on_brand')])
+      Text(this.followedUi ? '已关注' : '关注')
+        .fontSize(13)
+        .fontColor(this.followedUi ? $r('app.color.text_primary') : $r('app.color.text_on_brand'))
+        .maxLines(1)
+    }
+    .height(28)
+    .padding({ left: 10, right: 10 })
+    .justifyContent(FlexAlign.Center)
+    .backgroundColor(this.followedUi ? $r('app.color.bg_field') : $r('app.color.brand_primary'))
+    .borderRadius(14)
+    .onClick(() => {
+      this.toggleFollow();
+    })
   }
 
   @Builder
@@ -156,16 +205,18 @@ export struct UserRoutePage {
         this.goBack();
       })
 
-      Text(this.userName.length > 0 ? this.userName : '个人主页')
-        .fontSize(18)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.scrolled ? $r('app.color.text_primary') : Color.White)
-        .textShadow(this.scrolled
-          ? { radius: 0, color: Color.Transparent, offsetX: 0, offsetY: 0 }
-          : { radius: 6, color: '#66000000', offsetX: 0, offsetY: 1 })
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .layoutWeight(1)
+      if (this.collapsed()) {
+        Text(this.userName.length > 0 ? this.userName : '个人主页')
+          .fontSize(20)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('app.color.text_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+        this.followChip()
+      } else {
+        Blank()
+      }
 
       this.glyphButton($r('sys.symbol.magnifyingglass'), '搜索该 UP 主的视频', () => {
         this.searchThisUser();
@@ -178,14 +229,12 @@ export struct UserRoutePage {
           .height(MENU_ICON_SIZE)
           .objectFit(ImageFit.Contain)
           .draggable(false)
-          .fillColor(this.scrolled ? $r('app.color.text_primary') : Color.White)
+          .fillColor($r('app.color.text_primary'))
       }
       .width(MENU_ICON_HIT)
       .height(MENU_ICON_HIT)
       .justifyContent(FlexAlign.Center)
-      .backgroundColor(this.scrolled ? $r('app.color.bg_field') : '#F2FFFFFF')
-      .borderRadius(MENU_ICON_HIT / 2)
-      .border({ width: 0.5, color: '#1A000000' })
+      .backgroundColor(Color.Transparent)
       .bindMenu([
         {
           value: '分享 UP 主主页',
@@ -224,21 +273,12 @@ export struct UserRoutePage {
           breakpoint: 'sm',
           mid: this.mid,
           scrolled: $scrolled,
+          followedUi: $followedUi,
+          followBusy: $followBusy,
           onLoaded: (name: string) => {
             this.userName = name;
           }
         })
-
-        Column()
-          .width('100%')
-          .height(this.statusBarH + TITLE_BAR_HEIGHT + 24)
-          .linearGradient({
-            angle: 180,
-            colors: [['#4D000000', 0.0], ['#00000000', 1.0]]
-          })
-          .opacity(this.scrolled ? 0 : 1)
-          .animation({ duration: 220, curve: Curve.EaseOut })
-          .hitTestBehavior(HitTestMode.None)
 
         Column() {
           Row()
@@ -248,14 +288,15 @@ export struct UserRoutePage {
         }
         .width('100%')
         .alignItems(HorizontalAlign.Start)
-        .backgroundColor(this.scrolled ? $r('app.color.bg_page') : Color.Transparent)
+        .backgroundColor(this.collapsed() ? $r('app.color.bg_page') : Color.Transparent)
         .animation({ duration: 220, curve: Curve.EaseOut })
       }
       .width('100%')
       .height('100%')
     }
     .hideTitleBar(true)
-    .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP])
+    // 上下都铺到屏幕边缘：只让顶部的话，手势条那一条会露出窗口底色，像被一条白边盖住（V2.1.7）
+    .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
     .bindToScrollable([this.scroller])
     .backgroundColor($r('app.color.bg_page'))
     .translate({ x: this.slideX })

@@ -5,13 +5,14 @@ import { common } from '@kit.AbilityKit';
 import { systemShare } from '@kit.ShareKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { MaterialScope } from '../common/Materials';
-import { PAGE_PADDING } from '../common/DesignSpec';
+import { PAGE_PADDING, TITLE_BAR_HEIGHT } from '../common/DesignSpec';
 import { durationText, pubDateText, pubTimeText } from '../common/Format';
-import { FavFolder, LibraryItem, VideoOpenParam } from '../model/BiliModels';
+import { FavFolder, FavFolderOpenParam, LibraryItem, VideoOpenParam } from '../model/BiliModels';
 import { LibraryService } from '../services/LibraryService';
 import { HistoryStore } from '../services/HistoryStore';
 import { AuthService } from '../services/AuthService';
 import { StateView } from '../components/StateView';
+import { VideoStats } from '../components/VideoStats';
 
 /** 收藏 / 历史 / 稍后再看 三种列表 */
 const KIND_FAV: string = 'fav';
@@ -27,6 +28,14 @@ const ROW_HEIGHT: number = 94;
 const SWIPE_ACTION_W: number = 68;
 /** 版块内搜索输入框的组件 id：动态挂载的浮层里 defaultFocus 不生效，只能按 id 申请焦点 */
 const SEARCH_INPUT_ID: string = 'muli_library_search_input';
+
+/** 收藏一级页的两个分类：视频收藏夹 / 追番收藏（后者暂未接接口，只做占位） */
+const FAV_TAB_VIDEO: string = 'video';
+const FAV_TAB_BANGUMI: string = 'bangumi';
+
+/** 收藏夹卡片尺寸（两列） */
+const FOLDER_CARD_COVER_H: number = 84;
+const FOLDER_CARD_GAP: number = 10;
 
 /**
  * 我的收藏 / 观看历史 / 稍后再看（二级路由 name = 'library'）。
@@ -44,10 +53,21 @@ export struct LibraryPage {
   pathStack: NavPathStack | undefined = undefined;
   /** 'fav' | 'history' | 'toview' */
   kind: string = KIND_FAV;
+  /** 状态栏高度（vp）：ignoreLayoutSafeArea 后列表顶部要让出「状态栏 + 标题栏」这条高度 */
+  @Prop statusBarH: number = 32;
   @State materialLevel: hdsMaterial.MaterialLevel = hdsMaterial.MaterialLevel.SMOOTH;
   @State items: Array<LibraryItem> = [];
   @State folders: Array<FavFolder> = [];
   @State folderId: number = 0;
+  /** 收藏一级页的分类：'video'（收藏夹）/ 'bangumi'（追番，占位） */
+  @State favTab: string = FAV_TAB_VIDEO;
+  /** 收藏夹封面补拉中（folderList 不返 cover，只能按夹逐个拿首图） */
+  @State coversLoading: boolean = false;
+  /** 新建收藏夹弹层 */
+  @State createVisible: boolean = false;
+  @State createTitle: string = '';
+  @State createPrivacy: number = 0;
+  @State createBusy: boolean = false;
   @State loading: boolean = false;
   @State refreshing: boolean = false;
   @State loadingMore: boolean = false;
@@ -159,23 +179,50 @@ export struct LibraryPage {
       this.hasMore = false;
       return;
     }
-    // 重新载入时尽量停在原夹，夹被删了才回第一个
-    let target: number = this.folderId;
-    let found: boolean = false;
-    for (let i = 0; i < this.folders.length; i++) {
-      if (this.folders[i].id === target) {
-        found = true;
-        break;
+    // 一级页只列收藏夹卡片，不再默认展开第一个夹里的内容
+    this.items = [];
+    this.hasMore = false;
+    this.fillFolderCovers();
+  }
+
+  /**
+   * 收藏夹封面补拉。
+   *
+   * list-all 不返 cover，只能按夹各拉一条最新稿件的封面（LibraryService.folderCover 内部带缓存，
+   * 二次进入几乎零请求）。故意串行 + 只处理还缺封面的夹，避免一次打十几个请求出去。
+   */
+  private async fillFolderCovers(): Promise<void> {
+    if (this.coversLoading) {
+      return;
+    }
+    this.coversLoading = true;
+    try {
+      const next: Array<FavFolder> = this.folders.slice();
+      for (let i = 0; i < next.length; i++) {
+        const folder: FavFolder = next[i];
+        if (folder.cover.length > 0 || folder.count <= 0) {
+          continue;
+        }
+        try {
+          const cover: string = await LibraryService.folderCover(folder.id, folder.count);
+          if (cover.length > 0) {
+            const updated: FavFolder = new FavFolder();
+            updated.id = folder.id;
+            updated.title = folder.title;
+            updated.count = folder.count;
+            updated.contains = folder.contains;
+            updated.cover = cover;
+            next[i] = updated;
+            // 一张到手就先刷一次，别等全部拉完才出图
+            this.folders = next.slice();
+          }
+        } catch (err) {
+          // 单夹封面失败不影响列表
+        }
       }
+    } finally {
+      this.coversLoading = false;
     }
-    if (!found) {
-      target = this.folders[0].id;
-    }
-    this.folderId = target;
-    const page = await LibraryService.favMedias(target, 1);
-    this.items = page.items;
-    this.favPage = 1;
-    this.hasMore = page.hasMore;
   }
 
   private async loadHistoryFirst(): Promise<void> {
@@ -207,6 +254,10 @@ export struct LibraryPage {
 
   /** 上拉加载下一页：收藏按页码、历史按游标，稍后再看一次给全量所以没有下一页 */
   private async loadMore(): Promise<void> {
+    // 一级收藏页只列收藏夹，没有视频分页
+    if (this.kind === KIND_FAV) {
+      return;
+    }
     // 搜索结果是一次性的全量命中，没有下一页
     if (this.searchActive) {
       return;
@@ -216,24 +267,7 @@ export struct LibraryPage {
     }
     this.loadingMore = true;
     try {
-      if (this.kind === KIND_FAV) {
-        const page = await LibraryService.favMedias(this.folderId, this.favPage + 1);
-        this.favPage = this.favPage + 1;
-        const merged: Array<LibraryItem> = this.items.slice();
-        const seen: Set<string> = new Set();
-        for (let i = 0; i < merged.length; i++) {
-          seen.add(LibraryPage.keyOf(merged[i]));
-        }
-        for (let i = 0; i < page.items.length; i++) {
-          const key: string = LibraryPage.keyOf(page.items[i]);
-          if (!seen.has(key)) {
-            seen.add(key);
-            merged.push(page.items[i]);
-          }
-        }
-        this.items = merged;
-        this.hasMore = page.hasMore;
-      } else if (this.kind === KIND_HISTORY) {
+      if (this.kind === KIND_HISTORY) {
         const page = await LibraryService.history(this.nextMax, this.nextViewAt);
         this.items = LibraryPage.merge(this.items, page.items, this.hidden);
         this.nextMax = page.max;
@@ -247,26 +281,54 @@ export struct LibraryPage {
     }
   }
 
-  private async selectFolder(id: number): Promise<void> {
-    if (id === this.folderId) {
+  /** 进收藏夹二级页（V2.1.8：一级页只列夹，内容都在二级页） */
+  private openFolder(folder: FavFolder): void {
+    if (this.pathStack === undefined) {
+      this.toast('收藏夹暂不可用');
       return;
     }
-    this.folderId = id;
-    this.loading = true;
-    this.errorText = '';
-    try {
-      const page = await LibraryService.favMedias(id, 1);
-      this.items = page.items;
-      this.favPage = 1;
-      this.hasMore = page.hasMore;
-    } catch (err) {
-      this.items = [];
-      this.hasMore = false;
-      this.errorText = err instanceof Error ? err.message : '收藏内容加载失败';
-    } finally {
-      this.loading = false;
+    pushParamPage(this.pathStack, 'favFolder',
+      new FavFolderOpenParam(folder.id, folder.title, folder.count));
+  }
+
+  /** 一级页的放大镜：复用全站搜索页（用户要求「复用现有搜索页」） */
+  private openGlobalSearch(): void {
+    if (this.pathStack === undefined) {
+      return;
     }
-    this.scroller.scrollEdge(Edge.Top);
+    this.pathStack.pushPathByName('search', '');
+  }
+
+  private openCreateFolder(): void {
+    if (!this.loggedIn) {
+      this.toast('登录后才能新建收藏夹');
+      return;
+    }
+    this.createTitle = '';
+    this.createPrivacy = 0;
+    this.createVisible = true;
+  }
+
+  private async saveCreateFolder(): Promise<void> {
+    const name: string = this.createTitle.trim();
+    if (name.length === 0) {
+      this.toast('收藏夹名称不能为空');
+      return;
+    }
+    if (this.createBusy) {
+      return;
+    }
+    this.createBusy = true;
+    try {
+      await LibraryService.createFolder(name, this.createPrivacy);
+      this.createVisible = false;
+      this.toast('收藏夹已创建');
+      await this.loadFirst();
+    } catch (err) {
+      this.toast(err instanceof Error ? err.message : '新建失败');
+    } finally {
+      this.createBusy = false;
+    }
   }
 
   // ---------------- 版块内搜索（V2.1.4） ----------------
@@ -318,32 +380,26 @@ export struct LibraryPage {
     }
     this.searching = true;
     try {
-      if (this.kind === KIND_FAV) {
-        const page = await LibraryService.favMedias(this.folderId, 1, word);
-        this.items = page.items;
-        this.hasMore = false;
-      } else {
-        const lower: string = word.toLowerCase();
-        const hits: Array<LibraryItem> = [];
-        for (let i = 0; i < this.searchBackup.length; i++) {
-          const item: LibraryItem = this.searchBackup[i];
-          const title: string = item.card.title.toLowerCase();
-          const author: string = item.card.author.toLowerCase();
-          if (title.indexOf(lower) >= 0 || author.indexOf(lower) >= 0) {
-            hits.push(item);
-          }
+      const lower: string = word.toLowerCase();
+      const hits: Array<LibraryItem> = [];
+      for (let i = 0; i < this.searchBackup.length; i++) {
+        const item: LibraryItem = this.searchBackup[i];
+        const title: string = item.card.title.toLowerCase();
+        const author: string = item.card.author.toLowerCase();
+        if (title.indexOf(lower) >= 0 || author.indexOf(lower) >= 0) {
+          hits.push(item);
         }
-        this.items = hits;
-        this.hasMore = false;
       }
-      this.searchActive = true;
-      this.scroller.scrollEdge(Edge.Top);
+      this.items = hits;
+      this.hasMore = false;
     } catch (err) {
       this.toast(err instanceof Error ? err.message : '搜索失败');
       return;
     } finally {
       this.searching = false;
     }
+    this.searchActive = true;
+    this.scroller.scrollEdge(Edge.Top);
     this.toast(this.items.length > 0
       ? `找到 ${this.items.length} 条`
       : `没有匹配「${word}」的${this.kind === KIND_FAV ? '收藏' : '记录'}`);
@@ -576,7 +632,8 @@ export struct LibraryPage {
       return when.length > 0 ? `${author} · ${when}观看` : author;
     }
     if (this.kind === KIND_TOVIEW) {
-      return item.card.viewText.length > 0 ? `${author} · ${item.card.viewText}` : author;
+      // 播放量改由右侧图标行展示（V2.2.2），这里只留 UP 主
+      return author;
     }
     const when: string = pubDateText(item.timeTs);
     return when.length > 0 ? `${author} · 收藏于 ${when}` : author;
@@ -667,6 +724,17 @@ export struct LibraryPage {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
+          if (this.kind === KIND_TOVIEW) {
+            VideoStats({
+              play: item.card.viewText,
+              danmu: item.card.danmuText,
+              coin: item.card.coinText ?? '',
+              iconSize: 10,
+              textSize: 11,
+              tint: $r('app.color.text_tertiary'),
+              gap: 6
+            })
+          }
         }
         .width('100%')
         .alignItems(VerticalAlign.Center)
@@ -738,44 +806,199 @@ export struct LibraryPage {
     // 默认模式即可——动作区浮在 ListItem 之上，子按钮先拿到事件
   }
 
-  // ---------------- 收藏夹胶囊 ----------------
+  // ---------------- 分类标签（视频 / 追番） ----------------
 
   @Builder
-  folderStrip() {
-    Scroll() {
-      Row({ space: 8 }) {
-        ForEach(this.folders, (folder: FavFolder) => {
-          Row({ space: 5 }) {
-            Text(folder.title)
-              .fontSize(13)
-              .fontColor(this.folderId === folder.id
-                ? $r('app.color.text_on_brand') : $r('app.color.text_secondary'))
-              .maxLines(1)
-              .constraintSize({ maxWidth: 180 })
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(`${folder.count}`)
-              .fontSize(11)
-              .fontColor(this.folderId === folder.id
-                ? $r('app.color.text_on_brand') : $r('app.color.text_tertiary'))
-              .opacity(0.85)
-          }
-          .height(32)
-          .padding({ left: 14, right: 14 })
-          .backgroundColor(this.folderId === folder.id
-            ? $r('app.color.brand_primary') : $r('app.color.bg_field'))
-          .borderRadius(16)
-          .onClick(() => {
-            this.selectFolder(folder.id);
-          })
-        }, (folder: FavFolder) => `folder_${folder.id}`)
+  favTabStrip() {
+    Row({ space: 10 }) {
+      this.favTabChip('视频', FAV_TAB_VIDEO)
+      this.favTabChip('追番', FAV_TAB_BANGUMI)
+    }
+    .width('100%')
+    .height(52)
+    .padding({ left: PAGE_PADDING, right: PAGE_PADDING })
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  favTabChip(label: string, tab: string) {
+    Column({ space: 5 }) {
+      Text(label)
+        .fontSize(15)
+        .fontWeight(this.favTab === tab ? FontWeight.Medium : FontWeight.Normal)
+        .fontColor(this.favTab === tab ? $r('app.color.text_primary') : $r('app.color.text_tertiary'))
+      Row()
+        .width(this.favTab === tab ? 18 : 0)
+        .height(3)
+        .borderRadius(2)
+        .backgroundColor($r('app.color.brand_primary'))
+    }
+    .height(52)
+    .justifyContent(FlexAlign.Center)
+    .alignItems(HorizontalAlign.Center)
+    .padding({ left: 4, right: 4 })
+    .onClick(() => {
+      if (this.favTab !== tab) {
+        this.favTab = tab;
       }
-      .padding({ left: PAGE_PADDING, right: PAGE_PADDING })
+    })
+  }
+
+  // ---------------- 收藏夹卡片（一级页） ----------------
+
+  @Builder
+  folderCard(folder: FavFolder) {
+    Column() {
+      Stack({ alignContent: Alignment.BottomEnd }) {
+        if (folder.cover.length > 0) {
+          Image(folder.cover)
+            .width('100%')
+            .height(FOLDER_CARD_COVER_H)
+            .objectFit(ImageFit.Cover)
+            .draggable(false)
+        } else {
+          Row() {
+            Text(folder.title.length > 0 ? folder.title.substring(0, 1) : '收')
+              .fontSize(26)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.brand_primary'))
+          }
+          .width('100%')
+          .height(FOLDER_CARD_COVER_H)
+          .justifyContent(FlexAlign.Center)
+          .backgroundColor($r('app.color.brand_tint'))
+        }
+
+        // 右下角总数：和 b 站收藏夹卡片一致，压在封面右下
+        Row({ space: 3 }) {
+          SymbolGlyph($r('sys.symbol.play_square'))
+            .fontSize(10)
+            .fontColor([$r('app.color.text_on_media')])
+          Text(`${folder.count}`)
+            .fontSize(10)
+            .fontColor($r('app.color.text_on_media'))
+        }
+        .padding({ left: 5, right: 5, top: 1, bottom: 1 })
+        .margin({ right: 6, bottom: 6 })
+        .backgroundColor($r('app.color.scrim'))
+        .borderRadius(4)
+      }
+      .width('100%')
+      .height(FOLDER_CARD_COVER_H)
+      .clip(true)
+      .borderRadius({ topLeft: 12, topRight: 12 })
+
+      Text(folder.title.length > 0 ? folder.title : '未命名收藏夹')
+        .width('100%')
+        .fontSize(13)
+        .lineHeight(18)
+        .fontColor($r('app.color.text_primary'))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .padding({ left: 9, right: 9, top: 8 })
+    }
+    .width('100%')
+    .backgroundColor($r('app.color.bg_card'))
+    .borderRadius(12)
+    .clip(true)
+    .padding({ bottom: 9 })
+    .onClick(() => {
+      this.openFolder(folder);
+    })
+  }
+
+  /**
+   * 收藏夹两列网格。
+   *
+   * 注意别给卡片加右边距：48.5% + 48.5% + 两次 10vp 边距会超过 100%，
+   * Flex 就会老老实实折成一列（V2.1.8 踩过）。列间距交给 SpaceBetween。
+   */
+  @Builder
+  folderGrid() {
+    Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
+      ForEach(this.folders, (folder: FavFolder) => {
+        Column() {
+          this.folderCard(folder)
+        }
+        .width('48.5%')
+        .margin({ bottom: FOLDER_CARD_GAP })
+      }, (folder: FavFolder) => `foldercard_${folder.id}_${folder.cover.length > 0 ? 1 : 0}`)
+    }
+    .width('100%')
+    .padding({ left: PAGE_PADDING, right: PAGE_PADDING })
+  }
+
+  @Builder
+  createFolderSheet() {
+    Column({ space: 14 }) {
+      Text('新建收藏夹')
+        .fontSize(16)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('app.color.text_primary'))
+
+      TextInput({ text: this.createTitle, placeholder: '给收藏夹起个名字' })
+        .height(44)
+        .fontSize(14)
+        .backgroundColor($r('app.color.bg_field'))
+        .borderRadius(12)
+        .maxLength(40)
+        .onChange((value: string) => {
+          this.createTitle = value;
+        })
+
+      Row({ space: 8 }) {
+        Text('私密收藏夹')
+          .fontSize(14)
+          .fontColor($r('app.color.text_primary'))
+          .layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.createPrivacy === 1 })
+          .selectedColor($r('app.color.brand_primary'))
+          .onChange((on: boolean) => {
+            this.createPrivacy = on ? 1 : 0;
+          })
+      }
+      .width('100%')
       .height(44)
       .alignItems(VerticalAlign.Center)
+
+      Row({ space: 10 }) {
+        Text('取消')
+          .fontSize(14)
+          .fontColor($r('app.color.text_secondary'))
+          .layoutWeight(1)
+          .height(42)
+          .textAlign(TextAlign.Center)
+          .borderRadius(21)
+          .backgroundColor($r('app.color.bg_field'))
+          .onClick(() => {
+            this.createVisible = false;
+          })
+        Row() {
+          if (this.createBusy) {
+            LoadingProgress()
+              .width(18)
+              .height(18)
+              .color($r('app.color.text_on_brand'))
+          } else {
+            Text('创建')
+              .fontSize(14)
+              .fontColor($r('app.color.text_on_brand'))
+          }
+        }
+        .layoutWeight(1)
+        .height(42)
+        .justifyContent(FlexAlign.Center)
+        .borderRadius(21)
+        .backgroundColor($r('app.color.brand_primary'))
+        .onClick(() => {
+          this.saveCreateFolder();
+        })
+      }
+      .width('100%')
     }
-    .scrollable(ScrollDirection.Horizontal)
-    .scrollBar(BarState.Off)
     .width('100%')
+    .padding({ left: PAGE_PADDING * 2, right: PAGE_PADDING * 2, top: 20, bottom: 24 })
+    .alignItems(HorizontalAlign.Start)
   }
 
   // ---------------- 未登录 ----------------
@@ -818,19 +1041,73 @@ export struct LibraryPage {
     List({ scroller: this.scroller }) {
       // 标题栏是透明浮层（HdsNavDestination），列表要自己让出这条高度，否则首条内容顶到状态栏；
       // 搜索栏与标题栏同高同位，展开时不用再额外让地方
+      // ignoreLayoutSafeArea(TOP) 后列表从屏幕顶端开始，这里要补上「状态栏 + 标题栏」整条高度
       ListItem() {
         Row()
           .width('100%')
-          .height(64)
+          .height(this.statusBarH + TITLE_BAR_HEIGHT + 8)
       }
 
-      if (this.kind === KIND_FAV && this.folders.length > 1) {
+      if (this.kind === KIND_FAV) {
         ListItem() {
-          this.folderStrip()
+          this.favTabStrip()
         }
-      }
 
-      if (this.needLogin()) {
+        if (this.needLogin()) {
+          ListItem() {
+            this.loginBlock()
+          }
+        } else if (this.favTab === FAV_TAB_BANGUMI) {
+          // 追番收藏的接口还没接：明确写「待接入」，不拿视频收藏夹冒充
+          ListItem() {
+            StateView({
+              kind: 'empty',
+              message: '追番收藏还没接入',
+              hint: '这一版先把视频收藏夹做成二级页，追番随后补上'
+            })
+          }
+        } else if (this.loading && this.folders.length === 0) {
+          ListItem() {
+            StateView({ kind: 'loading', message: '正在加载收藏夹' })
+          }
+        } else if (this.errorText.length > 0 && this.folders.length === 0) {
+          ListItem() {
+            StateView({
+              kind: 'error',
+              message: this.errorText,
+              hint: this.loggedIn ? '下拉或点重试再试一次' : '登录后即可查看',
+              onRetry: () => {
+                this.loadFirst();
+              }
+            })
+          }
+        } else if (this.folders.length === 0) {
+          ListItem() {
+            StateView({
+              kind: 'empty',
+              message: '还没有收藏夹',
+              hint: '点右上角的加号新建一个，或在播放页点「收藏」'
+            })
+          }
+        } else {
+          ListItem() {
+            this.folderGrid()
+          }
+
+          if (this.noteText.length > 0) {
+            ListItem() {
+              Text(this.noteText)
+                .width('100%')
+                .fontSize(11)
+                .fontColor($r('app.color.text_tertiary'))
+                .textAlign(TextAlign.Center)
+                .padding({ left: PAGE_PADDING * 2, right: PAGE_PADDING * 2, top: 12 })
+            }
+          }
+        }
+
+        // 收藏一级页到这里就结束了：下面是历史 / 稍后再看共用的行列表
+      } else if (this.needLogin()) {
         ListItem() {
           this.loginBlock()
         }
@@ -991,7 +1268,26 @@ export struct LibraryPage {
         // 搜索态：标题与放大镜一起收起，这一条整条交给搜索栏，看起来就是标题栏向左展开成搜索框
         title: { mainTitle: this.searchVisible ? '' : this.titleText() },
         menu: {
-          value: this.searchVisible ? [] : [
+          value: this.searchVisible ? [] : (this.kind === KIND_FAV ? [
+            {
+              content: {
+                icon: $r('sys.symbol.magnifyingglass'),
+                label: '搜索',
+                action: () => {
+                  this.openGlobalSearch();
+                }
+              }
+            },
+            {
+              content: {
+                icon: $r('sys.symbol.plus_circle'),
+                label: '新建收藏夹',
+                action: () => {
+                  this.openCreateFolder();
+                }
+              }
+            }
+          ] : [
             {
               content: {
                 icon: $r('sys.symbol.magnifyingglass'),
@@ -1001,7 +1297,7 @@ export struct LibraryPage {
                 }
               }
             }
-          ]
+          ])
         }
       },
       style: {
@@ -1033,7 +1329,14 @@ export struct LibraryPage {
     })
     // 搜索态隐藏返回键：这一条整条是搜索栏，退出搜索靠点栏外任意位置
     .hideBackButton(this.searchVisible)
+    .bindSheet($$this.createVisible, this.createFolderSheet(), {
+      height: 300,
+      dragBar: true,
+      showClose: false,
+      backgroundColor: $r('app.color.bg_card')
+    })
     .bindToScrollable([this.scroller])
     .backgroundColor($r('app.color.bg_page'))
+    .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
   }
 }

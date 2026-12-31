@@ -134,6 +134,10 @@ export class DanmakuService {
     // 时间升序：播放时按游标顺序取，不用每次从头扫
     out.sort((a: DanmakuItem, b: DanmakuItem): number => a.timeMs - b.timeMs);
     console.info(`${TAG} parsed ${out.length} items from ${xml.length} chars`);
+    // 诊断用（V2.1.9）：接口偶尔只回一小段，需要看清到底回了什么
+    if (out.length === 0 && xml.length < 400) {
+      console.warn(`${TAG} empty body ${xml.length}: ${xml}`);
+    }
     return out;
   }
 
