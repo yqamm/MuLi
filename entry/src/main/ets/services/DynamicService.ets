@@ -83,13 +83,14 @@ export class DynamicService {
    * `/x/dynamic/feed/dyn/thumb` 需要登录态 + csrf（bili_jct），up=1 点赞、up=2 取消。
    * 未登录抛错交给页面提示，页面负责把乐观更新回滚。
    *
-   * V2.2.2 修复「动态快捷点赞报参数错误（-400）」：
-   * 动态页的 AJAX 接口（含本接口）在 web 端**全部走 wbi 签名**，缺 wts / w_rid
-   * 时 b 站一律返回 -400「参数错误」——之前只把 csrf 放 query、不带签名，
-   * 所以无论怎么调 body 都过不去。这里按官方形态依次尝试，任一成功即返回：
-   * 1. wbi 签名 query（csrf + platform + web_location）+ 表单 body，不发 Origin；
-   * 2. 退化为只带 csrf 的 query（老形态，留给风控放宽的场景）；
-   * 3. 再退化为带 Origin 的老形态。
+   * V2.2.2 曾以为是缺 wbi 签名（-400），改成 wbi query + 表单 body 后仍不行；
+   * V2.2.6 对照 Pilink 反编译确认：动态 AJAX 写接口（含本接口）**body 是 JSON**
+   * （Content-Type: application/json，字段 dyn_id_str / up / spmid），csrf 走 query，
+   * 用 application/x-www-form-urlencoded 表单时一律回 4100001「参数错误」。
+   * 这里按官方形态依次尝试，任一成功即返回：
+   * 1. JSON body + 只带 csrf 的 query，不发 Origin（Pilink dio 形态）；
+   * 2. 退化为同源 Origin（部分网关要求 Origin 与 Referer 同源）；
+   * 3. 再退化为 wbi 签名 query + JSON body（风控收紧场景）。
    */
   static async setLike(dynamicId: string, like: boolean): Promise<void> {
     const csrf: string = BiliCookie.csrf();
@@ -99,31 +100,17 @@ export class DynamicService {
     if (dynamicId.length === 0) {
       throw new Error('动态信息还没就绪');
     }
-    const form: Record<string, string> = {};
-    form['dyn_id_str'] = dynamicId;
-    form['up'] = like ? '1' : '2';
-    form['spmid'] = '333.1365.0.0';
-
-    let lastMessage: string = '';
-    // 1. wbi 签名（与动态 feed 同源形态）
-    try {
-      const sign: Record<string, string> = {};
-      sign['csrf'] = csrf;
-      sign['platform'] = 'web';
-      sign['web_location'] = '333.1365';
-      const signed: Record<string, string> = await WbiSign.signQuery(sign);
-      lastMessage = await DynamicService.thumbOnce(form, signed, BiliHttp.NO_ORIGIN);
-      if (lastMessage.length === 0) {
-        return;
-      }
-    } catch (err) {
-      lastMessage = `点赞失败：${String(err)}`;
-    }
-    // 2. 只带 csrf 的 query，不发 Origin
+    const payload: Record<string, Object> = {};
+    payload['dyn_id_str'] = dynamicId;
+    payload['up'] = like ? 1 : 2;
+    payload['spmid'] = '333.1365.0.0';
     const plain: Record<string, string> = {};
     plain['csrf'] = csrf;
+
+    let lastMessage: string = '';
+    // 1. JSON body + csrf query，不发 Origin（Pilink 形态）
     try {
-      const message: string = await DynamicService.thumbOnce(form, plain, BiliHttp.NO_ORIGIN);
+      const message: string = await DynamicService.thumbOnce(payload, plain, BiliHttp.NO_ORIGIN);
       if (message.length === 0) {
         return;
       }
@@ -131,9 +118,24 @@ export class DynamicService {
     } catch (err) {
       lastMessage = `点赞失败：${String(err)}`;
     }
-    // 3. 只带 csrf 的 query，同源 Origin
+    // 2. JSON body + csrf query，同源 Origin
     try {
-      const message: string = await DynamicService.thumbOnce(form, plain, '');
+      const message: string = await DynamicService.thumbOnce(payload, plain, '');
+      if (message.length === 0) {
+        return;
+      }
+      lastMessage = message;
+    } catch (err) {
+      lastMessage = `点赞失败：${String(err)}`;
+    }
+    // 3. wbi 签名 query + JSON body
+    try {
+      const sign: Record<string, string> = {};
+      sign['csrf'] = csrf;
+      sign['platform'] = 'web';
+      sign['web_location'] = '333.1365';
+      const signed: Record<string, string> = await WbiSign.signQuery(sign);
+      const message: string = await DynamicService.thumbOnce(payload, signed, BiliHttp.NO_ORIGIN);
       if (message.length === 0) {
         return;
       }
@@ -144,12 +146,12 @@ export class DynamicService {
     throw new Error(lastMessage.length > 0 ? lastMessage : '点赞失败');
   }
 
-  /** 单次 /dyn/thumb 请求：成功返回空串，失败返回可展示的错误文案 */
-  private static async thumbOnce(form: Record<string, string>, query: Record<string, string>,
+  /** 单次 /dyn/thumb 请求（JSON body）：成功返回空串，失败返回可展示的错误文案 */
+  private static async thumbOnce(payload: Record<string, Object>, query: Record<string, string>,
     origin: string): Promise<string> {
-    const body: Record<string, Object> = await BiliHttp.postForm(
-      BiliHttp.API_HOST, '/x/dynamic/feed/dyn/thumb', form,
-      'https://t.bilibili.com/', query, origin);
+    const body: Record<string, Object> = await BiliHttp.postJson(
+      BiliHttp.API_HOST, '/x/dynamic/feed/dyn/thumb', payload,
+      query, 'https://t.bilibili.com/', origin);
     const code: number = J.num(body, 'code');
     if (code === 0) {
       return '';

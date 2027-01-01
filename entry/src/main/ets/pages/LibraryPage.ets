@@ -1264,6 +1264,7 @@ export struct LibraryPage {
       .height('100%')
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         // 搜索态：标题与放大镜一起收起，这一条整条交给搜索栏，看起来就是标题栏向左展开成搜索框
         title: { mainTitle: this.searchVisible ? '' : this.titleText() },

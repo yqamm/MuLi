@@ -937,6 +937,8 @@ export struct VideoPage {
   private playbackOwner: string = '';
   /** 本页是否在栈顶可见：被盖住的页面不该反过来去抢正在看的这一路 */
   private pageVisible: boolean = true;
+  /** 页面是否还活着（aboutToDisappear 后置 false）；防止旧页面的延迟状态栏回调盖掉新页面 */
+  private statusBarAlive: boolean = true;
   /** 僵死页面自检：定时器句柄 / 连续未命中次数 / 是否已处理过 */
   private zombieTimer: number = -1;
   private zombieMiss: number = 0;
@@ -1133,7 +1135,11 @@ export struct VideoPage {
       if (state === 'prepared') {
         this.started = true;
         if (this.resumeMs > 0) {
-          this.player.seek(this.resumeMs);
+          // V2.2.6（需求 3.1）：以播放器真实时长再兜底一次，已看到结尾的直接从头播
+          const knownDuration: number = this.durationMs > 0 ? this.durationMs : this.player.durationMs;
+          if (knownDuration <= 0 || this.resumeMs < knownDuration - 2000) {
+            this.player.seek(this.resumeMs);
+          }
           this.resumeMs = 0;
         }
         // 起播后才接播控中心：这时画面尺寸与时长都已上报，元数据一次就是对的
@@ -2417,7 +2423,7 @@ export struct VideoPage {
         this.applyAvoidMode(KeyboardAvoidMode.RESIZE);
         this.readBottomInset(win);
         // 画布压到状态栏下面了，状态栏文字得用浅色（关闭沉浸 / 白色增量条时反过来）
-        this.applyStatusBarContent(win, this.lightStatusBar());
+        this.reassertStatusBar();
         this.keyboardWatcher = (height: number) => {
           this.keyboardH = height > 0 ? this.getUIContext().px2vp(height) : 0;
           this.syncKbOffset();
@@ -2448,6 +2454,33 @@ export struct VideoPage {
       .catch((err: Error) => {
         console.warn(`MuLiVideo statusBarContent failed: ${err.message}`);
       });
+  }
+
+  /**
+   * 重新下发状态栏图标明暗，并延迟补几次。
+   *
+   * V2.2.6 反馈：从推荐区打开的视频返回上一个视频、或竖屏连播返回普通页后，
+   * 状态栏只剩区域、系统图标不可见。子页 aboutToDisappear 下发深色、父页 onShown
+   * 下发浅色的先后顺序在转场中并不固定，`setWindowSystemBarEnable` / 横竖屏切换结束后
+   * 系统也可能把内容颜色重置回默认深色。这里在可见后延迟再落两次，确保最终以本页
+   * 当前所处的明暗状态为准。
+   */
+  private reassertStatusBar(): void {
+    if (this.mainWin === undefined || this.fullscreen || !this.statusBarAlive || !this.pageVisible) {
+      return;
+    }
+    const win: window.Window = this.mainWin;
+    this.applyStatusBarContent(win, this.lightStatusBar());
+    // 横竖屏 / 系统栏显隐完成后，系统可能还会再重置一次内容颜色；多在几个时间点兜底。
+    // 每个延迟回调都校验页面仍存活且可见，避免旧播放页的定时器去覆盖新页面。
+    const delays: Array<number> = [120, 400, 700, 1000, 1400, 1800, 2200];
+    delays.forEach((delay: number) => {
+      setTimeout(() => {
+        if (!this.fullscreen && this.statusBarAlive && this.pageVisible && this.mainWin === win) {
+          this.applyStatusBarContent(win, this.lightStatusBar());
+        }
+      }, delay);
+    });
   }
 
   /**
@@ -2775,6 +2808,8 @@ export struct VideoPage {
       // 一进来就把下一条备好
       this.prefetchNextPortrait();
     }
+    // 进出竖屏连播时画面是否铺到状态栏下面会变，图标明暗跟着重算
+    this.reassertStatusBar();
   }
 
   /** 竖屏连播点「评论」：退出连播回到普通播放页，并直接把信息区切到评论区 */
@@ -2797,9 +2832,12 @@ export struct VideoPage {
       this.loadComments(true);
     }
     this.showControls();
+    this.reassertStatusBar();
   }
 
   aboutToDisappear(): void {
+    // 从现在起本页的延迟状态栏回调都不再生效（否则退出后兜底定时器会盖掉目标页面的图标明暗）
+    this.statusBarAlive = false;
     this.stopDanmakuLoop();
     this.clearHiddenWatchdog();
     this.stopZombieWatch();
@@ -2881,7 +2919,15 @@ export struct VideoPage {
     // 退出本页把避让模式还原，避免影响其它页面（搜索页等）的默认弹起行为
     this.applyAvoidMode(KeyboardAvoidMode.OFFSET);
     if (this.mainWin !== undefined) {
-      this.applyStatusBarContent(this.mainWin, false);
+      // V2.2.6（需求 2）：退出本页时把状态栏还原成深色（给浅色页面用）。
+      // 但如果是「子播放页返回上一个播放页」，父页的 onShown 可能早于这里的回收时机，
+      // 立即落深色会把父页刚下发的浅色覆盖掉，造成返回后状态栏内容不可见。
+      // 延迟到转场之后再落深色；父页 onShown 里的 reassertStatusBar 也会在更晚的
+      // 120 / 400ms 再补浅色，最终的可见页永远以自己下发的明暗为准。
+      const win: window.Window = this.mainWin;
+      setTimeout(() => {
+        this.applyStatusBarContent(win, false);
+      }, 80);
     }
     if (this.mainWin !== undefined && this.keyboardWatcher !== undefined) {
       try {
@@ -3052,7 +3098,15 @@ export struct VideoPage {
       this.likeCount = info.likeCount;
       this.syncLikeText();
       if (this.prefs.continuePlay) {
-        this.resumeMs = await PlayerPrefs.loadProgress(this.context(), this.videoParam.bvid);
+        const saved: number = await PlayerPrefs.loadProgress(this.context(), this.videoParam.bvid);
+        // V2.2.6（需求 3.1）：已经看到结尾（距片尾不足 2 秒）的视频不再恢复进度，直接从头播，
+        // 免得「点开还是结尾那几秒，马上又播完」。
+        const endGuard: number = info.duration > 0 ? info.duration * 1000 - 2000 : 0;
+        if (saved > 0 && (endGuard <= 0 || saved < endGuard)) {
+          this.resumeMs = saved;
+        } else {
+          this.resumeMs = 0;
+        }
       }
       this.loading = false;
       this.loadSponsorSegments();
@@ -3539,6 +3593,13 @@ export struct VideoPage {
     this.sheetVisible = false;
   }
 
+  /** 从播放设置里的「字幕配置」跳转到 我的-设置-辅助功能（先收掉半模态，避免压在设置页上面） */
+  private openAccessibilitySettings(): void {
+    this.closeSheet();
+    // 用统一压栈入口，让本页被盖住时暂停并撤掉自动小窗，返回时再接着播
+    this.pushChild('settings_accessibility', '');
+  }
+
   /** 系统半模态收起（下滑 / 点蒙层 / 返回键）后清掉面板类型 */
   private onSheetDismiss(): void {
     this.sheetKind = '';
@@ -3939,7 +4000,10 @@ export struct VideoPage {
     this.subtitleItems = [];
     this.subtitleText = '';
     const cid: number = this.videoParam.cid;
-    if (!this.prefs.subtitleOn || cid <= 0) {
+    // V2.2.6（需求 5.3）：字幕总开关在「我的-设置-辅助功能-字幕配置」，默认关；
+    // 未开启总开关时不加载字幕轨，避免无谓的网络请求。
+    const subtitleEnabled: boolean = AppStorage.get<boolean>(AppPrefs.KEY_SUBTITLE_ENABLED) ?? false;
+    if (!this.prefs.subtitleOn || !subtitleEnabled || cid <= 0) {
       return;
     }
     const key: string = `${this.videoParam.bvid}#${cid}`;
@@ -4112,9 +4176,15 @@ export struct VideoPage {
     return layout;
   }
 
-  /** 按轨道分配位置；轨道全被占就丢弃这一条（弹幕海的正常处理方式） */
+  /**
+   * 按轨道分配位置；轨道全被占就丢弃这一条（弹幕海的正常处理方式）。
+   * V2.2.6（需求 4.2）海量模式：参考 Pilink 的 `danmakuMassive`——轨道全满时不再丢弃，
+   * 直接复用最早空出的轨道重叠显示（上屏条数上限同步放宽一倍）。
+   */
   private spawnDanmaku(item: DanmakuItem, now: number): void {
-    if (this.danmakuActive.length >= DANMAKU_MAX_ACTIVE_CEILING) {
+    const massive: boolean = this.prefs.danmakuMassive;
+    const ceiling: number = massive ? DANMAKU_MAX_ACTIVE_CEILING * 2 : DANMAKU_MAX_ACTIVE_CEILING;
+    if (this.danmakuActive.length >= ceiling) {
       return;
     }
     if (this.danmakuWidth <= 1 || this.danmakuHeight <= 1) {
@@ -4150,9 +4220,10 @@ export struct VideoPage {
     }
     // V2.2.3 补充：所有轨道都被占时，挑最早空出来的一条；只差一点（≤260ms）
     // 就直接复用，避免密集片段里大量弹幕被白白丢掉（官方弹幕海也允许轻微重叠）
+    // V2.2.6（需求 4.2）海量模式：不做 260ms 限制，最早空出的轨道直接重叠
     if (lane < 0) {
       let bestLane: number = -1;
-      let bestFreeAt: number = now + DANMAKU_REUSE_WINDOW_MS + 1;
+      let bestFreeAt: number = massive ? Number.MAX_VALUE : now + DANMAKU_REUSE_WINDOW_MS + 1;
       for (let i = 0; i < lanes; i++) {
         if (this.danmakuLanes[i].freeAt < bestFreeAt) {
           bestFreeAt = this.danmakuLanes[i].freeAt;
@@ -4216,7 +4287,7 @@ export struct VideoPage {
      */
     const frameKey: string = `${this.prefs.danmakuOn ? 1 : 0}|${Math.round(this.danmakuNow())}|` +
       `${this.danmakuActive.length}|${this.danmakuWidth}x${this.danmakuHeight}|` +
-      `${this.prefs.danmakuSize}|${this.prefs.danmakuOpacity}|${this.prefs.danmakuArea}`;
+      `${this.prefs.danmakuSize}|${this.prefs.danmakuWeight}|${this.prefs.danmakuOpacity}|${this.prefs.danmakuArea}`;
     if (frameKey === this.danmakuFrameKey) {
       return;
     }
@@ -4264,6 +4335,15 @@ export struct VideoPage {
     ctx.font = `${Math.round(size * ratio)}px sans-serif`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
+    // V2.2.6（需求 4.1）：弹幕粗细。Canvas 的 font 字重支持不稳定，改用同色描边加粗：
+    // 与填充同色、lineJoin 圆角，不会出现此前「描边逐帧抖动」的脏边。
+    const weight: number = this.prefs.danmakuWeight > 0 ? this.prefs.danmakuWeight : 0;
+    const strokeWidth: number = weight * ratio;
+    if (strokeWidth > 0) {
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.lineWidth = strokeWidth;
+    }
     /**
      * 不再给弹幕文字描边（V2.1.6）。
      *
@@ -4316,17 +4396,26 @@ export struct VideoPage {
         fade = Math.max(0, (1 - p) / 0.18);
       }
       ctx.globalAlpha = Math.max(0, Math.min(1, opacity * fade));
-      // 只填一遍：不再 strokeText 描边（描边在逐帧重绘时会抖成「阴影 + 裂纹」）
+      // V2.2.6（需求 4.1）：弹幕粗细用「与填充同色的圆角描边 + 填充」实现。
+      // 此前只算了 strokeWidth 却没有真正调用 strokeText，所以切换粗细档位毫无变化。
       if (bullet.fixed) {
         // 固定弹幕必须真居中：按文本中心对齐画布中线，不再依赖「画布宽 - 量出的文本宽」的估算
         // （之前偏右就是因为宽度估算与实际绘制宽度有差，误差全跑到了右边）
         ctx.textAlign = 'center';
         const centerX: number = canvasW / 2;
         ctx.fillStyle = bullet.color;
+        if (strokeWidth > 0) {
+          ctx.strokeStyle = bullet.color;
+          ctx.strokeText(bullet.text, centerX, y);
+        }
         ctx.fillText(bullet.text, centerX, y);
         ctx.textAlign = 'left';
       } else {
         ctx.fillStyle = bullet.color;
+        if (strokeWidth > 0) {
+          ctx.strokeStyle = bullet.color;
+          ctx.strokeText(bullet.text, x, y);
+        }
         ctx.fillText(bullet.text, x, y);
       }
       alive.push(bullet);
@@ -5562,8 +5651,12 @@ export struct VideoPage {
     this.fullscreenFromPortrait = false;
     try {
       const win: window.Window = await window.getLastWindow(this.context());
-      await win.setWindowSystemBarEnable(['status']);
+      this.mainWin = win;
       await win.setPreferredOrientation(window.Orientation.PORTRAIT);
+      await win.setWindowSystemBarEnable(['status']);
+      // V2.2.6（需求 2）：恢复系统栏后必须重新下发内容颜色。
+      // 系统栏重排、横竖屏切换都可能把内容颜色重置为默认深色，这里延迟补两次兜底。
+      this.reassertStatusBar();
     } catch (err) {
       console.warn(`MuLiVideo restore failed: ${String(err)}`);
     }
@@ -5573,6 +5666,8 @@ export struct VideoPage {
       this.resetPortraitSwitchState();
       this.showControls();
       this.prefetchNextPortrait();
+      // 竖屏连播的画面铺到屏幕上沿，状态栏固定压深色背景，补一次浅色兜底
+      this.reassertStatusBar();
     }
     setTimeout(() => {
       this.syncCanvasSize();
@@ -5641,6 +5736,8 @@ export struct VideoPage {
       this.syncCanvasSize();
     }, 60);
     this.showControls();
+    // V2.2.6（需求 2）：竖屏连播返回普通播放页时状态栏图标会丢失，这里按普通页规则重算
+    this.reassertStatusBar();
   }
 
   /** 等到小窗真的起来再退本页；起窗失败则原地不动 */
@@ -6254,6 +6351,10 @@ export struct VideoPage {
   // ---------------- 播放模式：循环 / 随机连播 / 停止推荐 ----------------
 
   private onPlayCompleted(): void {
+    // V2.2.6（需求 3.1）：播完即清掉这条的进度记录，下次点开从头播，不再停在结尾
+    if (this.prefs.continuePlay && this.videoParam.bvid.length > 0) {
+      PlayerPrefs.saveProgress(this.context(), this.videoParam.bvid, 0);
+    }
     // V2.1.9：竖屏 / 横屏播放模式各自独立（横屏保持原状）。
     // 竖屏：0 单集循环；1 随机连播（默认，菜单不显示）；2 合集连播；3 合集循环。
     // 合集连播/循环的下一条由 prefetchNextPortrait 按模式预取（末集进新视频或回到第 0 集）。
@@ -6507,12 +6608,14 @@ export struct VideoPage {
 
   /** 状态栏文字 / 图标的明暗：压在黑底上用浅色，白色增量条上用深色 */
   private lightStatusBar(): boolean {
-    return this.topImmersive || this.topInsetColor === 0;
+    // 竖屏连播 / 全屏时画布直接铺到屏幕上沿，状态栏压在视频画面上，固定用浅色；
+    // 普通播放页按「顶部沉浸 / 增量条颜色」决定。
+    return this.portraitMode || this.fullscreen || this.topImmersive || this.topInsetColor === 0;
   }
 
   /** 设置页改了沉浸 / 增量颜色：立刻同步状态栏图标明暗（窗口属性只在下发时生效） */
   private onTopStyleChanged(): void {
-    if (this.fullscreen || this.mainWin === undefined) {
+    if (this.fullscreen || this.mainWin === undefined || !this.pageVisible || !this.statusBarAlive) {
       return;
     }
     this.applyStatusBarContent(this.mainWin, this.lightStatusBar());
@@ -6562,15 +6665,13 @@ export struct VideoPage {
       }
       Row({ space: this.autoAllowed ? 8 : 6 }) {
         // V2.2.3：手动起播模式的播放 / 暂停按钮（暂停中显示播放三角，播放中显示暂停双竖线）；
-        // 补充需求：全屏播放模式下进度条最左侧也要常驻一份手动暂停按钮
-        if (!this.autoAllowed || this.fullscreen) {
-          SymbolGlyph(this.playing ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'))
-            .fontSize(18)
-            .fontColor([$r('app.color.text_on_media')])
-            .onClick(() => {
-              this.togglePlay();
-            })
-        }
+        // V2.2.6（需求 3.2）：竖屏 / 横屏的进度条左侧都常驻这一枚，不再只限于手动起播或全屏
+        SymbolGlyph(this.playing ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'))
+          .fontSize(18)
+          .fontColor([$r('app.color.text_on_media')])
+          .onClick(() => {
+            this.togglePlay();
+          })
         Text(this.formatMs(this.positionMs))
           .fontSize(11)
           .fontColor($r('app.color.text_on_media'))
@@ -7511,9 +7612,9 @@ export struct VideoPage {
           onReduce: (): void => {
             this.reduceCurrentVideo();
           },
-          // V2.2.1：空降助手「去配置」跳 我的-设置-辅助功能
+          // V2.2.1：空降助手「去配置」/ 字幕「去配置」跳 我的-设置-辅助功能
           onOpenAccessibility: (): void => {
-            this.pathStack?.pushPathByName('settings_accessibility', '');
+            this.openAccessibilitySettings();
           }
         })
       }
@@ -7863,6 +7964,13 @@ export struct VideoPage {
   @Builder
   portraitProgressBar() {
     Row({ space: 8 }) {
+      // V2.2.6（需求 3.2）：竖屏进度条左侧常驻暂停 / 播放按钮，与横屏底部控制条一致
+      SymbolGlyph(this.playing ? $r('sys.symbol.pause_fill') : $r('sys.symbol.play_fill'))
+        .fontSize(18)
+        .fontColor([$r('app.color.text_on_media')])
+        .onClick(() => {
+          this.togglePlay();
+        })
       Text(this.formatMs(this.positionMs))
         .fontSize(11)
         .fontColor($r('app.color.text_on_media'))
@@ -8660,6 +8768,9 @@ export struct VideoPage {
         },
         onReduce: (): void => {
           this.reduceCurrentVideo();
+        },
+        onOpenAccessibility: (): void => {
+          this.openAccessibilitySettings();
         }
       })
     }
@@ -10058,8 +10169,9 @@ export struct VideoPage {
    */
   @Builder
   endedOverlay() {
-    Column() {
+    Stack({ alignContent: Alignment.Top }) {
       Column() {
+        Column() {
         // 上部分：左侧推荐封面 + 右侧两行（视频名称 / UP 主 · 播放量 · 弹幕数）
         Row({ space: 10 }) {
           Stack() {
@@ -10165,11 +10277,19 @@ export struct VideoPage {
       .padding(12)
       .backgroundColor($r('app.color.media_card'))
       .borderRadius(14)
+      }
+      .width('100%')
+      .height('100%')
+      .padding({ left: 18, right: 18, top: PLAYER_BAR_HEIGHT + this.topSafe() })
+      .justifyContent(FlexAlign.Center)
+
+      // V2.2.6（需求 3.3）：结束态的推荐层盖住了 playerLayer 里的 topBar，
+      // 全屏「停止推荐」时返回 / 首页按钮会一起消失。这里在最上层补一份同款顶栏，
+      // 推荐卡整体下移（paddingTop = 顶栏高度 + 状态栏安全区），按钮不再被遮。
+      this.topBar()
     }
     .width('100%')
     .height('100%')
-    .padding({ left: 18, right: 18 })
-    .justifyContent(FlexAlign.Center)
     .backgroundColor(Color.Black)
   }
 
@@ -10488,6 +10608,9 @@ export struct VideoPage {
       this.hiddenAtMs = 0;
       this.hiddenWatchdogStrikes = 0;
       this.clearHiddenWatchdog();
+      // V2.2.6（需求 2）：从推荐视频 / UP 主页返回时，子页 aboutToDisappear 会把状态栏内容
+      // 改成深色；本页是黑底，必须重新下发浅色并延迟兜底，否则状态栏只剩区域、内容看不见。
+      this.reassertStatusBar();
       // 回到栈顶就接管播放权：万一下面那一路还留着，这里一并按住
       this.claimPlayback();
       if (this.pausedForPush) {

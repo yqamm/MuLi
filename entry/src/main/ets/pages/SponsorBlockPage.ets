@@ -19,6 +19,7 @@ const ROW_HEIGHT: number = 56;
  */
 @Component
 export struct SponsorBlockPage {
+  @StorageProp('muli_statusBarH') statusBarH: number = 39;
   pathStack: NavPathStack | undefined = undefined;
   @State materialLevel: hdsMaterial.MaterialLevel = hdsMaterial.MaterialLevel.SMOOTH;
   @StorageLink(AppPrefs.KEY_SB_ENABLED) sbEnabled: boolean = false;
@@ -547,7 +548,7 @@ export struct SponsorBlockPage {
           Column() {
             Row()
               .width('100%')
-              .height(64)
+              .height(64 + this.statusBarH)
 
             this.sectionLabel('总开关')
             Column() {
@@ -644,6 +645,7 @@ export struct SponsorBlockPage {
       .height('100%')
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: '空降助手' }
       },

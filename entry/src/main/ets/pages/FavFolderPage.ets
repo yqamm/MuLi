@@ -1555,6 +1555,7 @@ export struct FavFolderPage {
       })
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: '' },
         stackBuilder: () => {

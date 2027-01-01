@@ -42,6 +42,12 @@ export class PlayerPrefs {
   /** 弹幕滚动速度（相对倍率，越大越快） */
   static readonly DANMAKU_SPEEDS: Array<number> = [0.6, 1, 1.6, 2.4];
   static readonly SPEED_LABELS: Array<string> = ['慢', '中', '快', '极快'];
+  /**
+   * 弹幕粗细（V2.2.6）：额外描边宽度（vp），0 为当前标准粗细（只 fillText）。
+   * 四档逐级上调，最高档 2.4vp（约等于标准字形再加粗一半）。
+   */
+  static readonly DANMAKU_WEIGHTS: Array<number> = [0, 0.8, 1.6, 2.4];
+  static readonly WEIGHT_LABELS: Array<string> = ['标准', '加粗', '粗', '特粗'];
 
   /** 视频播放模式（横屏）：0 单集循环 / 1 随机连播 / 2 停止推荐 */
   static readonly PLAY_MODE_LABELS: Array<string> = ['单集循环', '随机连播', '停止推荐'];
@@ -93,12 +99,16 @@ export class PlayerPrefs {
   /** 全屏模式锁定图标位置：0 左侧 / 1 右侧（V2.2.3 补充） */
   lockPos: number = 0;
   danmakuOn: boolean = true;
-  /** 显示 CC 字幕（P0-3）：自动选择中文轨并跟随进度绘制 */
-  subtitleOn: boolean = true;
+  /** 显示 CC 字幕（P0-3）：自动选择中文轨并跟随进度绘制；V2.2.6 起默认关闭 */
+  subtitleOn: boolean = false;
   danmakuArea: number = 1;
   danmakuOpacity: number = 1;
   danmakuSize: number = PlayerPrefs.DANMAKU_SIZE_DEFAULT;
+  /** 弹幕粗细（V2.2.6）：0 标准，逐级加粗到 2.4vp */
+  danmakuWeight: number = 0;
   danmakuSpeed: number = 1;
+  /** 弹幕海量模式（V2.2.6）：轨道占满后仍显示，允许重叠而不是丢弃 */
+  danmakuMassive: boolean = false;
   /** 推荐视频过滤词：中文逗号分隔，命中标题的推荐视频不再出现在播放页推荐里 */
   filterRecommend: string = '';
   /** 视频弹幕过滤词：中文逗号分隔，命中的弹幕不上屏 */
@@ -155,11 +165,13 @@ export class PlayerPrefs {
       result.portraitPlayMode = store.getSync('portrait_play_mode', 1) as number;
       result.lockPos = store.getSync('lock_pos', 0) as number;
       result.danmakuOn = store.getSync('danmaku_on', true) as boolean;
-      result.subtitleOn = store.getSync('subtitle_on', true) as boolean;
+      result.subtitleOn = store.getSync('subtitle_on', false) as boolean;
       result.danmakuArea = store.getSync('danmaku_area', 1) as number;
       result.danmakuOpacity = store.getSync('danmaku_opacity', 1) as number;
       result.danmakuSize = PlayerPrefs.snapSize(store.getSync('danmaku_size', PlayerPrefs.DANMAKU_SIZE_DEFAULT) as number);
+      result.danmakuWeight = PlayerPrefs.snapWeight(store.getSync('danmaku_weight', 0) as number);
       result.danmakuSpeed = store.getSync('danmaku_speed', 1) as number;
+      result.danmakuMassive = store.getSync('danmaku_massive', false) as boolean;
       result.filterRecommend = store.getSync('filter_recommend', '') as string;
       result.filterDanmaku = store.getSync('filter_danmaku', '') as string;
       result.sbCategories = store.getSync('sb_categories', 'sponsor,selfpromo,interaction') as string;
@@ -241,8 +253,12 @@ export class PlayerPrefs {
         return 'danmaku_opacity';
       case 'danmakuSize':
         return 'danmaku_size';
+      case 'danmakuWeight':
+        return 'danmaku_weight';
       case 'danmakuSpeed':
         return 'danmaku_speed';
+      case 'danmakuMassive':
+        return 'danmaku_massive';
       case 'filterRecommend':
         return 'filter_recommend';
       case 'filterDanmaku':
@@ -317,6 +333,23 @@ export class PlayerPrefs {
       if (gap < bestGap) {
         bestGap = gap;
         best = size;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * 弹幕粗细吸到档位表（V2.2.6）：旧值或非法值回落到最接近的档位。
+   */
+  static snapWeight(value: number): number {
+    let best: number = 0;
+    let bestGap: number = Number.MAX_VALUE;
+    for (let i = 0; i < PlayerPrefs.DANMAKU_WEIGHTS.length; i++) {
+      const weight: number = PlayerPrefs.DANMAKU_WEIGHTS[i];
+      const gap: number = Math.abs(weight - value);
+      if (gap < bestGap) {
+        bestGap = gap;
+        best = weight;
       }
     }
     return best;

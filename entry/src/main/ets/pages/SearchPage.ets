@@ -1021,10 +1021,11 @@ export struct SearchPage {
       }
       .width('100%')
       .height('100%')
-      .padding({ top: Math.max(56, this.topInset - this.statusBarH) })
+      .padding({ top: Math.max(56, this.topInset) })
       .alignItems(HorizontalAlign.Start)
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: '' },
         stackBuilder: () => {

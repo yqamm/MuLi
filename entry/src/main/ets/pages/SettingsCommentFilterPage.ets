@@ -16,6 +16,7 @@ const ROW_HEIGHT: number = 56;
  */
 @Component
 export struct SettingsCommentFilterPage {
+  @StorageProp('muli_statusBarH') statusBarH: number = 39;
   pathStack: NavPathStack | undefined = undefined;
   @State materialLevel: hdsMaterial.MaterialLevel = hdsMaterial.MaterialLevel.SMOOTH;
   @State filterOn: boolean = false;
@@ -317,7 +318,7 @@ export struct SettingsCommentFilterPage {
           Column() {
             Row()
               .width('100%')
-              .height(64)
+              .height(64 + this.statusBarH)
 
             this.sectionLabel('评论过滤')
             Column() {
@@ -370,6 +371,7 @@ export struct SettingsCommentFilterPage {
       .height('100%')
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: '评论过滤' }
       },

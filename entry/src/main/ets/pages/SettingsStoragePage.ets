@@ -16,6 +16,7 @@ const ROW_HEIGHT: number = 56;
  */
 @Component
 export struct SettingsStoragePage {
+  @StorageProp('muli_statusBarH') statusBarH: number = 39;
   pathStack: NavPathStack | undefined = undefined;
   @State materialLevel: hdsMaterial.MaterialLevel = hdsMaterial.MaterialLevel.SMOOTH;
   @StorageLink(AppPrefs.KEY_CACHE_ONLY_WIFI) cacheOnlyWifi: boolean = true;
@@ -195,7 +196,7 @@ export struct SettingsStoragePage {
         Column() {
           Row()
             .width('100%')
-            .height(64)
+            .height(64 + this.statusBarH)
 
           this.sectionLabel('下载')
           Column() {
@@ -234,6 +235,7 @@ export struct SettingsStoragePage {
       .align(Alignment.Top)
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: '缓存与存储' }
       },

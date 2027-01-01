@@ -25,6 +25,7 @@ const SMS_COUNTDOWN: number = 60;
  */
 @Component
 export struct LoginPage {
+  @StorageProp('muli_statusBarH') statusBarH: number = 39;
   pathStack: NavPathStack | undefined = undefined;
   /** 'qr' 扫码 / 'phone' 手机号 */
   @State mode: string = 'qr';
@@ -615,7 +616,7 @@ export struct LoginPage {
         Column({ space: 14 }) {
           Row()
             .width('100%')
-            .height(64)
+            .height(64 + this.statusBarH)
           this.modeSwitch()
           if (this.mode === 'qr') {
             this.qrBlock()
@@ -636,6 +637,7 @@ export struct LoginPage {
       .edgeEffect(EdgeEffect.Spring)
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: '登录' }
       },

@@ -47,6 +47,7 @@ function badgeText(count: number): string {
  */
 @Component
 export struct MessagePage {
+  @StorageProp('muli_statusBarH') statusBarH: number = 39;
   pathStack: NavPathStack | undefined = undefined;
   @State materialLevel: hdsMaterial.MaterialLevel = hdsMaterial.MaterialLevel.SMOOTH;
   @State unread: MsgUnread = new MsgUnread();
@@ -383,7 +384,7 @@ export struct MessagePage {
             // 标题栏由 HdsNavDestination 绘制并悬浮在内容之上，这里让出它的高度
             Row()
               .width('100%')
-              .height(64)
+              .height(64 + this.statusBarH)
             this.categoryGrid()
             if (!this.loggedIn) {
               this.loginTip()
@@ -407,6 +408,7 @@ export struct MessagePage {
       .height('100%')
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: '' },
         stackBuilder: () => {

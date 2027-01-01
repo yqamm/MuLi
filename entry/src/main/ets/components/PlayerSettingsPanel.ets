@@ -58,7 +58,10 @@ export struct PlayerSettingsPanel {
   @State danmakuAreaValue: number = 1;
   @State danmakuOpacityValue: number = 1;
   @State danmakuSizeValue: number = 18;
+  @State danmakuWeightValue: number = 0;
   @State danmakuSpeedValue: number = 1;
+  /** 「显示字幕」受控状态：未配置服务时用户点开也要回弹到关闭 */
+  @State subtitleOnView: boolean = false;
   /**
    * 画中画四开关（V2.1.3 补充）：走 AppStorage（AppPrefs），
    * 与「我的 - 设置 - 播放器」里的同名开关是同一批 key，两边任一处切换另一处即时更新。
@@ -86,7 +89,9 @@ export struct PlayerSettingsPanel {
     this.danmakuAreaValue = this.prefs.danmakuArea;
     this.danmakuOpacityValue = this.prefs.danmakuOpacity;
     this.danmakuSizeValue = this.prefs.danmakuSize;
+    this.danmakuWeightValue = this.prefs.danmakuWeight;
     this.danmakuSpeedValue = this.prefs.danmakuSpeed;
+    this.subtitleOnView = this.prefs.subtitleOn;
   }
 
   /**
@@ -117,6 +122,8 @@ export struct PlayerSettingsPanel {
         return this.indexOfValue(PlayerPrefs.DANMAKU_RATIOS, this.danmakuOpacityValue);
       case 'danmakuSize':
         return this.indexOfValue(PlayerPrefs.DANMAKU_SIZES, this.danmakuSizeValue);
+      case 'danmakuWeight':
+        return this.indexOfValue(PlayerPrefs.DANMAKU_WEIGHTS, this.danmakuWeightValue);
       case 'danmakuSpeed':
         return this.indexOfValue(PlayerPrefs.DANMAKU_SPEEDS, this.danmakuSpeedValue);
       default:
@@ -142,6 +149,8 @@ export struct PlayerSettingsPanel {
         return PlayerPrefs.RATIO_LABELS[index];
       case 'danmakuSize':
         return PlayerPrefs.SIZE_LABELS[index];
+      case 'danmakuWeight':
+        return PlayerPrefs.WEIGHT_LABELS[index];
       case 'danmakuSpeed':
         return PlayerPrefs.SPEED_LABELS[index];
       case 'preference':
@@ -179,6 +188,57 @@ export struct PlayerSettingsPanel {
       this.getUIContext().getPromptAction().showToast({ message: text, duration: 1600 });
     } catch (err) {
       // 提示失败不影响设置本身
+    }
+  }
+
+  /**
+   * 字幕大模型服务是否已配置（V2.2.6）。
+   * 当前版本只有占位，具体配置项下版本接入；这里始终视为未配置，
+   * 后续接入后改为读取配置项 / 连通性检测结果。
+   */
+  private subtitleServiceReady(): boolean {
+    return false;
+  }
+
+  /** 把字幕开关拉回关闭（同时落盘并通知播放页清掉字幕） */
+  private keepSubtitleOff(): void {
+    this.subtitleOnView = false;
+    this.prefs.subtitleOn = false;
+    this.commitBoolean('subtitleOn', false);
+  }
+
+  /**
+   * 字幕开关提示（V2.2.6）：
+   * 开启字幕需要外部大模型服务做翻译 / 转换，当前版本尚未配置——
+   * 弹出「不开启 / 去配置」两个选项；无论用户选择哪一项或直接关掉弹窗，
+   * 都不会自动打开字幕（只有用户显式选「去配置」才跳转，且开关仍保持关闭）。
+   */
+  private showSubtitleUnavailable(): void {
+    // 弹窗出现前先确保关闭：用户不选择 / 点外部关闭时也不会自动开启
+    this.keepSubtitleOff();
+    try {
+      this.getUIContext().showAlertDialog({
+        title: '服务不可用',
+        message: '请前往我的-设置-辅助功能-字幕配置',
+        autoCancel: true,
+        primaryButton: {
+          value: '不开启',
+          action: () => {
+            this.keepSubtitleOff();
+          }
+        },
+        secondaryButton: {
+          value: '去配置',
+          action: () => {
+            this.keepSubtitleOff();
+            this.onOpenAccessibility?.();
+          }
+        }
+      });
+    } catch (err) {
+      // 弹窗失败时退化为 toast，至少让用户看到提示；字幕保持关闭
+      this.keepSubtitleOff();
+      this.toast('服务不可用，请前往我的-设置-辅助功能-字幕配置');
     }
   }
 
@@ -229,6 +289,11 @@ export struct PlayerSettingsPanel {
         this.prefs.danmakuSize = PlayerPrefs.DANMAKU_SIZES[index];
         this.danmakuSizeValue = this.prefs.danmakuSize;
         this.commitNumber('danmakuSize', this.prefs.danmakuSize);
+        break;
+      case 'danmakuWeight':
+        this.prefs.danmakuWeight = PlayerPrefs.DANMAKU_WEIGHTS[index];
+        this.danmakuWeightValue = this.prefs.danmakuWeight;
+        this.commitNumber('danmakuWeight', this.prefs.danmakuWeight);
         break;
       case 'danmakuSpeed':
         this.prefs.danmakuSpeed = PlayerPrefs.DANMAKU_SPEEDS[index];
@@ -293,13 +358,59 @@ export struct PlayerSettingsPanel {
             case 'danmakuOn':
               this.prefs.danmakuOn = value;
               break;
-            case 'subtitleOn':
-              this.prefs.subtitleOn = value;
+            case 'danmakuMassive':
+              this.prefs.danmakuMassive = value;
               break;
             default:
               break;
           }
           this.commitBoolean(key, value);
+        })
+    }
+    .width('100%')
+    .constraintSize({ minHeight: ROW_HEIGHT })
+    .padding({ top: 8, bottom: 8 })
+    .alignItems(VerticalAlign.Center)
+    .border({ width: { bottom: 1 }, color: $r('app.color.divider') })
+  }
+
+  /**
+   * 「显示字幕」专用开关行（V2.2.6）。
+   * 与其他开关不同：服务未配置时点击开启不会生效，而是回弹到关闭并弹出
+   * 「不开启 / 去配置」对话框；用户不选、点外部或返回关闭都保持关闭。
+   */
+  @Builder
+  subtitleToggleRow() {
+    Row() {
+      Column({ space: 2 }) {
+        Text('显示字幕')
+          .fontSize(14)
+          .fontColor($r('app.color.text_primary'))
+        Text('自动加载视频 CC 字幕并跟随进度显示，优先中文轨')
+          .fontSize(11)
+          .fontColor($r('app.color.text_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
+
+      Toggle({ type: ToggleType.Switch, isOn: $$this.subtitleOnView })
+        .selectedColor($r('app.color.brand_primary'))
+        .onChange((value: boolean) => {
+          if (!value) {
+            this.prefs.subtitleOn = false;
+            this.commitBoolean('subtitleOn', false);
+            return;
+          }
+          if (this.subtitleServiceReady()) {
+            this.prefs.subtitleOn = true;
+            this.commitBoolean('subtitleOn', true);
+            return;
+          }
+          // 未配置服务：绝不自动开启，开关回弹，弹窗由用户选择「不开启」或「去配置」
+          this.prefs.subtitleOn = false;
+          this.showSubtitleUnavailable();
         })
     }
     .width('100%')
@@ -537,6 +648,8 @@ export struct PlayerSettingsPanel {
       this.qualityRow()
       this.menuRow('全屏模式锁定位置', 'lockPos', PlayerPrefs.LOCK_POS_LABELS,
         '全屏播放时锁定图标显示在左侧或右侧')
+      // V2.2.6（需求 5.1）：显示字幕从「弹幕设置」移到基础类，排在视频自动播放之前
+      this.subtitleToggleRow()
       this.appToggleRow('视频自动播放', '开启后，进入视频后自动播放',
         AppPrefs.KEY_AUTO_PLAY, this.autoPlay)
       this.appToggleRow('移动网络下允许播放', '开启后移动网络也会自动播放，注意流量使用',
@@ -601,13 +714,16 @@ export struct PlayerSettingsPanel {
 
       this.sectionTitle('弹幕设置')
       this.toggleRow('显示弹幕', '关闭后不再拉取与绘制弹幕，只播放画面', 'danmakuOn', this.prefs.danmakuOn)
-      this.toggleRow('显示字幕', '自动加载视频 CC 字幕并跟随进度显示，优先中文轨', 'subtitleOn', this.prefs.subtitleOn)
+      // V2.2.6（需求 4.2）：海量模式参考 Pilink——轨道占满后仍继续显示，允许重叠而不是丢弃
+      this.toggleRow('海量模式', '轨道占满后弹幕重叠显示，不再丢弃（参考 Pilink）', 'danmakuMassive', this.prefs.danmakuMassive)
       this.filterRow('视频弹幕过滤', '命中关键词的弹幕不会显示')
       this.menuRow('显示区域', 'danmakuArea', PlayerPrefs.RATIO_LABELS,
         '弹幕占画面高度的比例，越小越不挡画面')
       this.menuRow('不透明度', 'danmakuOpacity', PlayerPrefs.RATIO_LABELS,
         '调低后弹幕变淡，画面更清楚')
       this.menuRow('弹幕字号', 'danmakuSize', PlayerPrefs.SIZE_LABELS, '同时影响同屏轨道数量')
+      // V2.2.6（需求 4.1）：弹幕粗细，当前标准为最细档，逐级加粗
+      this.menuRow('弹幕粗细', 'danmakuWeight', PlayerPrefs.WEIGHT_LABELS, '标准为当前粗细，逐级加粗到最高档')
       this.menuRow('滚动速度', 'danmakuSpeed', PlayerPrefs.SPEED_LABELS, '调快后同一时间屏幕上的弹幕更少')
 
       Row().height(16)

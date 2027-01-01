@@ -64,6 +64,7 @@ const SPONSOR_CATEGORIES: Array<SponsorCategoryOption> = [
  */
 @Component
 export struct SettingsDetailPage {
+  @StorageProp('muli_statusBarH') statusBarH: number = 39;
   pathStack: NavPathStack | undefined = undefined;
   /** 分区：appearance / player / playpage */
   @Prop section: string = SECTION_APPEARANCE;
@@ -108,6 +109,8 @@ export struct SettingsDetailPage {
   @State sbCategories: string = 'sponsor,selfpromo,interaction';
   /** 视频推荐流来源（V2.2.1）：0 = 手机端，1 = Web端 */
   @StorageLink(AppPrefs.KEY_REC_FEED) recFeed: number = 0;
+  /** 字幕总开关（V2.2.6）：默认关；具体配置项下版本增加 */
+  @StorageLink(AppPrefs.KEY_SUBTITLE_ENABLED) subtitleEnabled: boolean = false;
   /** 移动网络下允许自动播放（V2.2.3 二次补充）：默认关闭 */
   @StorageLink(AppPrefs.KEY_MOBILE_AUTO_PLAY) mobileAutoPlay: boolean = false;
   /** 快捷操作三项（V2.1.6）：长按菜单 / 简介自动展开 / 简介可复制 */
@@ -1330,6 +1333,21 @@ export struct SettingsDetailPage {
     .borderRadius(CARD_RADIUS)
   }
 
+  /**
+   * 字幕配置分组（V2.2.6，需求 5.3）：目前只有总开关，默认关闭；
+   * 具体的大模型 / 翻译配置项下版本增加。
+   */
+  @Builder
+  subtitleGroup() {
+    Column() {
+      this.toggleRow('字幕总开关', '请先于下方进行配置，连接功后开启',
+        AppPrefs.KEY_SUBTITLE_ENABLED, this.subtitleEnabled, true)
+    }
+    .width('100%')
+    .backgroundColor($r('app.color.bg_card'))
+    .borderRadius(CARD_RADIUS)
+  }
+
   /** 视频推荐分组（V2.2.1）：推荐流来源（手机端 / Web端），切换后回首页自动刷新 */
   @Builder
   recFeedGroup() {
@@ -1351,7 +1369,7 @@ export struct SettingsDetailPage {
           Column() {
             Row()
               .width('100%')
-              .height(64)
+              .height(64 + this.statusBarH)
 
             if (this.section === SECTION_PLAYER) {
               this.sectionLabel('播放器')
@@ -1374,6 +1392,8 @@ export struct SettingsDetailPage {
               this.sponsorBlockGroup()
               this.sectionLabel('视频推荐')
               this.recFeedGroup()
+              this.sectionLabel('字幕配置')
+              this.subtitleGroup()
             } else {
               this.sectionLabel('外观展示')
               this.appearanceDisplayGroup()
@@ -1401,6 +1421,7 @@ export struct SettingsDetailPage {
       .height('100%')
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: this.pageTitle() }
       },
