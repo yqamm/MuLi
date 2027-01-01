@@ -9,6 +9,7 @@ import { PlaceholderPanel } from '../components/PlaceholderPanel';
  */
 @Component
 export struct PublishPage {
+  @StorageProp('muli_statusBarH') statusBarH: number = 39;
   pathStack: NavPathStack | undefined = undefined;
   @State materialLevel: hdsMaterial.MaterialLevel = hdsMaterial.MaterialLevel.SMOOTH;
   private scroller: Scroller = new Scroller();
@@ -58,7 +59,7 @@ export struct PublishPage {
         Column({ space: 12 }) {
           Row()
             .width('100%')
-            .height(64)
+            .height(64 + this.statusBarH)
           Row({ space: 10 }) {
             this.entryTile($r('sys.symbol.video'), '投稿视频', '选择稿件上传')
             this.entryTile($r('sys.symbol.square_and_pencil'), '发动态', '图文与视频动态')
@@ -88,6 +89,7 @@ export struct PublishPage {
       .edgeEffect(EdgeEffect.Spring)
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: '发布' }
       },

@@ -9,6 +9,7 @@ import {
 } from '../common/DesignSpec';
 import { HomePage } from './HomePage';
 import { DynamicPage } from './DynamicPage';
+import { DynamicDetailPage, DynamicDetailParam } from './DynamicDetailPage';
 import { HotPage } from './HotPage';
 import { LivePage } from './LivePage';
 import { PublishPage } from './PublishPage';
@@ -46,7 +47,7 @@ import { HoldingHandService } from '../services/HoldingHandService';
 import { PiPHost } from '../services/PiPHost';
 import { ScrollSignal } from '../common/ScrollSignal';
 import { UserOpenParam, UserProfile, UserSearchParam, VideoOpenParam, FavFolderOpenParam,
-  RelationOpenParam, SpaceCollectionParam } from '../model/BiliModels';
+  RelationOpenParam, SpaceCollectionParam, DynamicCard } from '../model/BiliModels';
 import {
   HdsNavigation, HdsNavigationTitleMode, HdsTabs, HdsTabsController, ScrollEffectType, hdsMaterial
 } from '@kit.UIDesignKit';
@@ -396,6 +397,7 @@ struct Index {
       const area: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
       const sb: number = Math.round(this.getUIContext().px2vp(area.topRect.height));
       this.statusBarH = sb;
+      AppStorage.setOrCreate('muli_statusBarH', sb);
       this.topInset = sb + 56;
       this.winH = Math.round(this.getUIContext().px2vp(win.getWindowProperties().windowRect.height));
     }).catch(() => {
@@ -452,6 +454,14 @@ struct Index {
       return param as VideoOpenParam;
     }
     return new VideoOpenParam('', 0, 0);
+  }
+
+  /** 路由参数 → 动态卡片（V2.2.6 动态详情页）：DynamicDetailParam 直传，其余给空 */
+  private dynamicDetailCardOf(param: Object): DynamicCard | null {
+    if (param instanceof DynamicDetailParam) {
+      return (param as DynamicDetailParam).card;
+    }
+    return null;
   }
 
   /** 通用网页二级页参数：WebLinkParam 直传，字符串当 url，其余给空参数 */
@@ -770,6 +780,8 @@ struct Index {
       AboutPage({ pathStack: this.pathStack })
     } else if (name === 'video') {
       VideoPage({ pathStack: this.pathStack, videoParam: this.videoParamOf(param) })
+    } else if (name === 'dynamicDetail') {
+      DynamicDetailPage({ pathStack: this.pathStack, card: this.dynamicDetailCardOf(param) })
     } else if (name === 'settings') {
       SettingsPage({ pathStack: this.pathStack })
     } else if (name === 'settings_appearance') {
@@ -920,7 +932,7 @@ struct Index {
             materialLevel: this.materialLevel
           }
         },
-        avoidLayoutSafeArea: false,
+        avoidLayoutSafeArea: true,
         enableComponentSafeArea: false
       })
       .bindToScrollable(this.scrollersBound)

@@ -5,6 +5,7 @@ import { AuthService } from '../services/AuthService';
 import { AppPrefs } from '../services/AppPrefs';
 import { DynamicService } from '../services/DynamicService';
 import { DynamicCardView } from '../components/DynamicCardView';
+import { DynamicDetailParam } from './DynamicDetailPage';
 import { QuickUpCell } from '../components/QuickUpCell';
 import { ListFooter, StateView } from '../components/StateView';
 import { ScrollSignal } from '../common/ScrollSignal';
@@ -733,7 +734,10 @@ export struct DynamicPage {
                       this.openVideo(item.video as VideoCard, false);
                       return;
                     }
-                    this.toast('图片 / 文字动态：详情页待建设');
+                    // V2.2.6：图文 / 文字动态进详情页（套评论区图文查看器）
+                    if (this.pathStack !== undefined) {
+                      pushParamPage(this.pathStack, 'dynamicDetail', new DynamicDetailParam(item));
+                    }
                   },
                   onAuthorTap: (mid: number) => {
                     this.openUser(mid);

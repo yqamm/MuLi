@@ -34,6 +34,7 @@ const SWIPE_ACTION_W: number = 68;
  */
 @Component
 export struct MsgFeedPage {
+  @StorageProp('muli_statusBarH') statusBarH: number = 39;
   pathStack: NavPathStack | undefined = undefined;
   /** 四类之一：reply / at / like / sys */
   kind: string = MSG_KIND_REPLY;
@@ -602,7 +603,7 @@ export struct MsgFeedPage {
             .fontSize(1)
         }
         .width('100%')
-        .height(64)
+        .height(64 + this.statusBarH)
       }
 
       if (!this.loggedIn) {
@@ -739,6 +740,7 @@ export struct MsgFeedPage {
       .height('100%')
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: msgKindTitle(this.kind) },
         menu: {

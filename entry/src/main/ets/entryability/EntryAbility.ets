@@ -139,6 +139,7 @@ export default class EntryAbility extends UIAbility {
       const win = window.getLastWindow(ctx);
       win.then((w: window.Window) => {
         w.setWindowBackgroundColor(this.pageBackgroundColor());
+        this.applyTransparentNavBar(w);
       }).catch(() => {
         // 窗口尚未就绪，忽略
       });
@@ -151,9 +152,28 @@ export default class EntryAbility extends UIAbility {
   private applyWindowBackground(windowStage: window.WindowStage): void {
     try {
       const win: window.Window = windowStage.getMainWindowSync();
+      win.setWindowLayoutFullScreen(true).catch((err: Error) => {
+        hilog.warn(DOMAIN, TAG, 'setWindowLayoutFullScreen failed: %{public}s', err.message);
+      });
       win.setWindowBackgroundColor(this.pageBackgroundColor());
+      this.applyTransparentNavBar(win);
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'setWindowBackgroundColor failed');
+    }
+  }
+
+  /** 底部沉浸：导航区透明，透传页面背景色，去掉系统导航条的白色衬底 */
+  private applyTransparentNavBar(win: window.Window): void {
+    try {
+      win.setWindowSystemBarProperties({
+        statusBarColor: '#00000000',
+        navigationBarColor: '#00000000'
+      })
+        .catch((err: Error) => {
+          hilog.warn(DOMAIN, TAG, 'setWindowSystemBarProperties failed: %{public}s', err.message);
+        });
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'setWindowSystemBarProperties sync failed');
     }
   }
 

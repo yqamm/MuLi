@@ -20,6 +20,7 @@ const ROUTE_STORAGE: string = 'settings_storage';
  */
 @Component
 export struct SettingsPage {
+  @StorageProp('muli_statusBarH') statusBarH: number = 39;
   pathStack: NavPathStack | undefined = undefined;
   @State materialLevel: hdsMaterial.MaterialLevel = hdsMaterial.MaterialLevel.SMOOTH;
   private scroller: Scroller = new Scroller();
@@ -85,7 +86,7 @@ export struct SettingsPage {
         Column({ space: 10 }) {
           Row()
             .width('100%')
-            .height(64)
+            .height(64 + this.statusBarH)
 
           this.entryCard($r('sys.symbol.paintbrush'), '通用设置',
             '底部隐藏、默认启动页、UP 主过长名称、播放区顶部沉浸与增量颜色', ROUTE_APPEARANCE)
@@ -117,6 +118,7 @@ export struct SettingsPage {
       .align(Alignment.Top)
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: '设置' }
       },

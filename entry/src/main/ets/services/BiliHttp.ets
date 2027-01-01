@@ -803,6 +803,57 @@ export class BiliHttp {
   }
 
   /**
+   * JSON POST（V2.2.6 动态点赞 4100001 修复）。
+   *
+   * 动态 AJAX 写接口（/x/dynamic/feed/dyn/thumb）web 端实际发的是
+   * `Content-Type: application/json` + JSON body，csrf 走 query；
+   * 用表单 body 时接口一律回 4100001「参数错误」。这里按官方形态实现，
+   * 其余（鉴权 cookie、风控码记录、cookie 回写）与 postForm 保持一致。
+   */
+  static async postJson(host: string, path: string, json: Record<string, Object>,
+    query: Record<string, string> = {},
+    referer: string = 'https://www.bilibili.com/',
+    origin: string = ''): Promise<Record<string, Object>> {
+    const queryKeys: Array<string> = Object.keys(query);
+    let queryText: string = '';
+    for (let i = 0; i < queryKeys.length; i++) {
+      if (i > 0) {
+        queryText += '&';
+      }
+      queryText += `${encodeURIComponent(queryKeys[i])}=${encodeURIComponent(query[queryKeys[i]])}`;
+    }
+    const url: string = queryText.length > 0
+      ? `https://${host}${path}?${queryText}`
+      : `https://${host}${path}`;
+    const headers: Record<string, string> = BiliHttp.headers(referer, true, origin);
+    headers['Content-Type'] = 'application/json';
+    const request: http.HttpRequest = http.createHttp();
+    await BiliRequestGate.acquire();
+    try {
+      const response: http.HttpResponse = await request.request(url, {
+        method: http.RequestMethod.POST,
+        header: headers,
+        extraData: JSON.stringify(json),
+        connectTimeout: 10000,
+        readTimeout: 15000,
+        expectDataType: http.HttpDataType.STRING
+      });
+      BiliCookie.capture(response);
+      const parsed: Record<string, Object> = BiliHttp.parse(response.result);
+      const code: number = J.num(parsed, 'code');
+      if (BiliRequestGate.isRiskCode(code)) {
+        BiliRequestGate.noteRisk(code);
+      } else {
+        BiliRequestGate.noteSuccess();
+      }
+      return parsed;
+    } finally {
+      request.destroy();
+      BiliRequestGate.release();
+    }
+  }
+
+  /**
    * multipart/form-data 上传（图片上传专用）。
    *
    * 头 / 文件 / 尾按 UTF-8 转成字节后拼成一个 ArrayBuffer；

@@ -96,6 +96,8 @@ export class AppPrefs {
   static readonly KEY_CACHE_ONLY_WIFI: string = 'muli_cacheOnlyWifi';
   /** 缓存与存储：默认缓存清晰度（下标对应 PlayerPrefs.QUALITY_LABELS，V2.2.5 占位） */
   static readonly KEY_CACHE_QN: string = 'muli_cacheQn';
+  /** 字幕配置（V2.2.6）：字幕总开关，默认关；具体模型配置项下版本增加 */
+  static readonly KEY_SUBTITLE_ENABLED: string = 'muli_subtitleEnabled';
 
   /** 默认启动页候选：与底部栏版块一一对应，番剧暂未建版块 */
   static readonly START_TAB_LABELS: Array<string> = ['首页', '动态', '番剧', '热门', '直播'];
@@ -171,6 +173,7 @@ export class AppPrefs {
       AppStorage.setOrCreate(AppPrefs.KEY_HOLDING_HAND, store.getSync('holding_hand', false) as boolean);
       AppStorage.setOrCreate(AppPrefs.KEY_CACHE_ONLY_WIFI, store.getSync('cache_only_wifi', true) as boolean);
       AppStorage.setOrCreate(AppPrefs.KEY_CACHE_QN, store.getSync('cache_qn', 0) as number);
+      AppStorage.setOrCreate(AppPrefs.KEY_SUBTITLE_ENABLED, store.getSync('subtitle_enabled', false) as boolean);
     } catch (err) {
       console.warn(`MuLiAppPrefs load failed: ${String(err)}`);
     }
@@ -213,6 +216,7 @@ export class AppPrefs {
     AppStorage.setOrCreate(AppPrefs.KEY_HOLDING_HAND, false);
     AppStorage.setOrCreate(AppPrefs.KEY_CACHE_ONLY_WIFI, true);
     AppStorage.setOrCreate(AppPrefs.KEY_CACHE_QN, 0);
+    AppStorage.setOrCreate(AppPrefs.KEY_SUBTITLE_ENABLED, false);
   }
 
   /** 字体大小下标 → 系统字体缩放比例（越界回退标准） */
@@ -304,6 +308,8 @@ export class AppPrefs {
         return 'cache_only_wifi';
       case AppPrefs.KEY_CACHE_QN:
         return 'cache_qn';
+      case AppPrefs.KEY_SUBTITLE_ENABLED:
+        return 'subtitle_enabled';
       default:
         return key;
     }

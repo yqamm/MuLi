@@ -10,6 +10,7 @@ import { BlacklistService, BlacklistPage as BlacklistFeed, BlacklistUser } from 
  */
 @Component
 export struct BlacklistPage {
+  @StorageProp('muli_statusBarH') statusBarH: number = 39;
   pathStack: NavPathStack | undefined = undefined;
   @State materialLevel: hdsMaterial.MaterialLevel = hdsMaterial.MaterialLevel.SMOOTH;
   @State items: Array<BlacklistUser> = [];
@@ -157,7 +158,7 @@ export struct BlacklistPage {
         Column() {
           Row()
             .width('100%')
-            .height(64)
+            .height(64 + this.statusBarH)
 
           Row() {
             Text(`黑名单用户（${this.total}）`)
@@ -244,6 +245,7 @@ export struct BlacklistPage {
       .align(Alignment.Top)
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: '黑名单管理' }
       },

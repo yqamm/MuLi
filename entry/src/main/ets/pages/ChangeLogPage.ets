@@ -12,6 +12,7 @@ import { CHANGELOG, ChangeLogEntry } from '../common/Changelog';
  */
 @Component
 export struct ChangeLogPage {
+  @StorageProp('muli_statusBarH') statusBarH: number = 39;
   pathStack: NavPathStack | undefined = undefined;
   @State materialLevel: hdsMaterial.MaterialLevel = hdsMaterial.MaterialLevel.SMOOTH;
   /** 当前展开的卡片下标，-1 表示全部收起 */
@@ -102,7 +103,7 @@ export struct ChangeLogPage {
         Column({ space: 10 }) {
           Row()
             .width('100%')
-            .height(64)
+            .height(64 + this.statusBarH)
 
           ForEach(CHANGELOG, (entry: ChangeLogEntry, index: number) => {
             this.entryCard(entry, index)
@@ -125,6 +126,7 @@ export struct ChangeLogPage {
       .edgeEffect(EdgeEffect.Spring)
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: '更新日志' }
       },

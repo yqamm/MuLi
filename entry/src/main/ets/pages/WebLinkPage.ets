@@ -137,6 +137,7 @@ export struct WebLinkPage {
       .height('100%')
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: this.pageTitle() },
         menu: {

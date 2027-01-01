@@ -922,6 +922,7 @@ export struct RelationPageView {
       .height('100%')
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: this.searchVisible ? '' : this.titleText() },
         menu: {

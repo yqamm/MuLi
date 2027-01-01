@@ -34,6 +34,7 @@ const PROBE_TIMES: number = 10;
  */
 @Component
 export struct WebLoginPage {
+  @StorageProp('muli_statusBarH') statusBarH: number = 39;
   pathStack: NavPathStack | undefined = undefined;
   /** 'reset' 表示进入前清空 WebView cookie 与本机登录态（登录态已失效时从我的页带过来） */
   @Prop mode: string = '';
@@ -376,7 +377,7 @@ export struct WebLoginPage {
         // 这里让出标题栏高度，否则提示条会被标题压住。
         Row()
           .width('100%')
-          .height(56)
+          .height(56 + this.statusBarH)
         Row({ space: 8 }) {
           Text(this.tip)
             .fontSize(11)
@@ -429,6 +430,7 @@ export struct WebLoginPage {
       .height('100%')
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: '官方网页登录' }
       },

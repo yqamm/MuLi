@@ -16,6 +16,7 @@ const ROW_HEIGHT: number = 56;
  */
 @Component
 export struct SettingsAudioPage {
+  @StorageProp('muli_statusBarH') statusBarH: number = 39;
   pathStack: NavPathStack | undefined = undefined;
   @State materialLevel: hdsMaterial.MaterialLevel = hdsMaterial.MaterialLevel.SMOOTH;
   @State decodeMode: number = 0;
@@ -285,7 +286,7 @@ export struct SettingsAudioPage {
         Column() {
           Row()
             .width('100%')
-            .height(64)
+            .height(64 + this.statusBarH)
 
           this.sectionLabel('解码')
           Column() {
@@ -344,6 +345,7 @@ export struct SettingsAudioPage {
       .align(Alignment.Top)
     }
     .titleBar({
+      avoidLayoutSafeArea: true,
       content: {
         title: { mainTitle: '音频设置' }
       },
